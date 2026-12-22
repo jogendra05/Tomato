@@ -1,0 +1,50 @@
+import { Router } from 'express';
+import type { PrismaClient } from '@prisma/client';
+import { z } from 'zod';
+import { AppError } from '../../shared/errors/app-error.js';
+import { asyncHandler } from '../../shared/http/async-handler.js';
+
+const restaurantIdSchema = z.string().uuid();
+
+export function createMenuRouter(prisma: PrismaClient): Router {
+  const router = Router();
+
+  router.get(
+    '/:restaurantId/menu',
+    asyncHandler(async (req, res) => {
+      const restaurantId = restaurantIdSchema.parse(req.params.restaurantId);
+      try {
+        const restaurant = await prisma.restaurant.findUnique({
+          where: { userId: restaurantId },
+          select: { userId: true, isActive: true },
+        });
+
+        if (!restaurant || !restaurant.isActive) {
+          throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
+        }
+
+        const items = await prisma.menuItem.findMany({
+          where: { restaurantId, isAvailable: true },
+          orderBy: { name: 'asc' },
+          select: { id: true, name: true, pricePaise: true },
+        });
+
+        res.status(200).json({
+          items: items.map((item) => ({
+            id: item.id,
+            name: item.name,
+            price: item.pricePaise,
+            currency: 'INR',
+          })),
+        });
+      } catch (error: unknown) {
+        if (error instanceof AppError) {
+          throw error;
+        }
+        throw new AppError(503, 'DEPENDENCY_UNAVAILABLE', 'Menu read is temporarily unavailable.');
+      }
+    }),
+  );
+
+  return router;
+}

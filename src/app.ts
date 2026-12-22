@@ -4,8 +4,12 @@ import helmet from 'helmet';
 import { JSON_BODY_LIMIT } from './config/constants.js';
 import type { Env } from './config/env.js';
 import { createEvalActorsRouter } from './modules/actors/eval-actors.routes.js';
+import { createOrderRouter } from './modules/orders/order.routes.js';
+import { createPaymentWebhookRouter } from './modules/payments/webhook.routes.js';
+import { createMenuRouter } from './modules/restaurants/menu.routes.js';
 import { errorHandler, notFoundHandler } from './shared/errors/error-handler.js';
 import { createHealthRouter, type HealthCheckers } from './shared/http/health.js';
+import { captureRawBody } from './shared/http/raw-body.js';
 import { getRequestId, requestIdMiddleware } from './shared/http/request-context.js';
 import { getLogger } from './shared/observability/logger.js';
 
@@ -21,7 +25,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.disable('x-powered-by');
   app.use(helmet());
   app.use(requestIdMiddleware);
-  app.use(express.json({ limit: JSON_BODY_LIMIT }));
+  app.use(express.json({ limit: JSON_BODY_LIMIT, verify: captureRawBody }));
   app.use((req, _res, next) => {
     getLogger().info(
       {
@@ -38,6 +42,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   if (options.env && options.prisma) {
     app.use('/api/eval', createEvalActorsRouter({ env: options.env, prisma: options.prisma }));
+    app.use('/api/restaurants', createMenuRouter(options.prisma));
+    app.use('/api/orders', createOrderRouter({ env: options.env, prisma: options.prisma }));
+    app.use(
+      '/api/payments',
+      createPaymentWebhookRouter({ env: options.env, prisma: options.prisma }),
+    );
   }
 
   app.use(notFoundHandler);
