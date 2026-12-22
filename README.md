@@ -1,0 +1,120 @@
+# Tomato Backend
+
+Modular monolith for the Tomato food-delivery backend. One codebase and one image run two processes:
+
+- **API** — Express HTTP server (`src/api.ts`)
+- **Worker** — background process (`src/worker.ts`)
+
+PostgreSQL is the durable source of truth and is provided by managed Prisma Postgres. Redis holds ephemeral rider location state. Kafka transports asynchronous events. This repository does not run a local PostgreSQL container in the VM Compose stack.
+
+M1 delivers the foundation only: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. Auth, orders, payments, dispatch, tracking, AI support, Kafka consumers, and the transactional outbox relay are later modules.
+
+## Prerequisites
+
+- Node.js 24+
+- npm
+- Docker Engine and the Compose plugin, if you start Redis and Kafka locally
+- Prisma Postgres connection strings when you are ready to apply migrations
+
+## Environment
+
+Copy the example file and replace placeholders. Never commit a real `.env` file.
+
+```bash
+cp .env.example .env
+```
+
+Required at API and worker startup:
+
+- `NODE_ENV`
+- `PORT`
+- `DATABASE_URL` — Prisma Postgres **pooled** URL for runtime queries
+- `DIRECT_URL` — Prisma Postgres **direct** URL for migrations
+- `REDIS_URL`
+- `KAFKA_BROKERS`
+- `JWT_SECRET`
+- `WEBHOOK_SECRET`
+
+The process fails fast with a safe error if required variables are missing or invalid. Secret values are not printed.
+
+## Install and build
+
+```bash
+npm install
+npx prisma generate
+npm run build
+```
+
+Useful scripts:
+
+```bash
+npm run typecheck
+npm run lint
+npm run dev:api
+npm run dev:worker
+npm run start:api
+npm run start:worker
+```
+
+## Migrations
+
+**Do not run migrations until `DATABASE_URL` and `DIRECT_URL` are configured.** M1 writes the schema and `prisma/migrations/20261222110000_init/migration.sql` but does not apply them.
+
+When a database is available:
+
+```bash
+npx prisma migrate deploy
+```
+
+Use the direct URL for migrate/Studio/`pg_dump`. Runtime API and worker processes use the pooled `DATABASE_URL`. Do not use `prisma db push` as the deployment migration strategy.
+
+## Start API and worker locally
+
+Configure `.env`, then:
+
+```bash
+npm run dev:api
+npm run dev:worker
+```
+
+The API listens on `PORT` and currently serves:
+
+- `GET /health/live` — process liveness; does not check PostgreSQL, Redis, or Kafka
+- `GET /health/ready` — returns `503` if a required dependency is unavailable
+
+The worker validates configuration, logs startup, and waits. Outbox relay and dispatch loops are not started in M1.
+
+## Docker Compose
+
+Compose starts `api`, `worker`, `redis`, and a single-node KRaft `kafka` broker. There is no `postgres` service.
+
+```bash
+docker compose up --build
+```
+
+Redis and Kafka stay on the private Compose network. Only the API HTTP port is published.
+
+The API and worker containers still need `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, and `WEBHOOK_SECRET` from `.env` or the host environment.
+
+## Health and errors
+
+Error responses use this shape:
+
+```json
+{
+  "error": {
+    "code": "INTERNAL_ERROR",
+    "message": "An unexpected error occurred.",
+    "details": []
+  },
+  "request_id": "a-unique-request-id"
+}
+```
+
+`GET /health/live` succeeds even if the database is down. `GET /health/ready` checks PostgreSQL, Redis, and Kafka and does not crash the process when a dependency is unavailable.
+
+## Current limitations
+
+- Business routes (`/api/...`), JWT auth, OpenAPI `/docs`, SSE, and AI support are not implemented yet.
+- Kafka adapters can connect and ping only. They do not publish domain events or run consumers.
+- The init migration has not been applied in this workspace because no database URL is configured.
