@@ -29,6 +29,7 @@ async function main(): Promise<void> {
   const app = createApp({
     env,
     prisma,
+    redis,
     checkers: {
       postgres: async () => {
         await pingPrisma(prisma, HEALTH_CHECK_TIMEOUT_MS);

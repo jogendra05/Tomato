@@ -1,11 +1,13 @@
 import express, { type Express } from 'express';
 import type { PrismaClient } from '@prisma/client';
 import helmet from 'helmet';
+import type { Redis } from 'ioredis';
 import { JSON_BODY_LIMIT } from './config/constants.js';
 import type { Env } from './config/env.js';
 import { createEvalActorsRouter } from './modules/actors/eval-actors.routes.js';
 import { createOrderRouter } from './modules/orders/order.routes.js';
 import { createPaymentWebhookRouter } from './modules/payments/webhook.routes.js';
+import { createRiderLocationRouter } from './modules/riders/location.routes.js';
 import { createMenuRouter } from './modules/restaurants/menu.routes.js';
 import { errorHandler, notFoundHandler } from './shared/errors/error-handler.js';
 import { createHealthRouter, type HealthCheckers } from './shared/http/health.js';
@@ -17,6 +19,7 @@ export type CreateAppOptions = {
   checkers?: HealthCheckers;
   env?: Env;
   prisma?: PrismaClient;
+  redis?: Redis;
 };
 
 export function createApp(options: CreateAppOptions = {}): Express {
@@ -48,6 +51,16 @@ export function createApp(options: CreateAppOptions = {}): Express {
       '/api/payments',
       createPaymentWebhookRouter({ env: options.env, prisma: options.prisma }),
     );
+    if (options.redis) {
+      app.use(
+        '/api/riders',
+        createRiderLocationRouter({
+          env: options.env,
+          prisma: options.prisma,
+          redis: options.redis,
+        }),
+      );
+    }
   }
 
   app.use(notFoundHandler);
