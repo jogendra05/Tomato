@@ -82,4 +82,31 @@ describe('health', () => {
       kafka: 'up',
     });
   });
+
+  it('returns 503 from /health/ready when a checker hangs past the timeout', async () => {
+    const app = createApp({
+      checkers: {
+        postgres: async () => undefined,
+        redis: () =>
+          new Promise(() => {
+            // Intentionally never resolves so the health timeout path is exercised.
+          }),
+        kafka: async () => undefined,
+      },
+    });
+
+    const started = Date.now();
+    const response = await request(app).get('/health/ready');
+    const elapsedMs = Date.now() - started;
+
+    expect(response.status).toBe(503);
+    expect(response.body.status).toBe('unavailable');
+    expect(response.body.checks).toEqual({
+      postgres: 'up',
+      redis: 'down',
+      kafka: 'up',
+    });
+    expect(elapsedMs).toBeGreaterThanOrEqual(1900);
+    expect(elapsedMs).toBeLessThan(5000);
+  }, 10_000);
 });

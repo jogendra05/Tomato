@@ -50,7 +50,7 @@ function startWorker(): WorkerHandle {
 }
 
 function isAlive(child: ChildProcess): boolean {
-  return child.exitCode === null && child.signalCode === null && !child.killed;
+  return child.exitCode === null && child.signalCode === null;
 }
 
 async function waitForExit(
@@ -126,4 +126,34 @@ describe('worker process', () => {
     expect(exit.code).toBe(0);
     expect(handle.stdout).toContain('Shutdown complete');
   }, 20_000);
+
+  it('exits 0 on SIGINT after remaining alive', async () => {
+    handle = startWorker();
+    await waitForStdout(handle, 'Worker process started and waiting', 5000);
+
+    await new Promise((resolve) => {
+      setTimeout(resolve, 500);
+    });
+
+    expect(isAlive(handle.child)).toBe(true);
+    handle.child.kill('SIGINT');
+
+    const exit = await waitForExit(handle.child, 8000);
+    expect(exit.signal).toBeNull();
+    expect(exit.code).toBe(0);
+    expect(handle.stdout).toContain('Shutdown complete');
+  }, 20_000);
+
+  it('exits 0 on SIGTERM after stdout and stderr pipes are closed', async () => {
+    handle = startWorker();
+    await waitForStdout(handle, 'Worker process started and waiting', 5000);
+
+    handle.child.stdout?.destroy();
+    handle.child.stderr?.destroy();
+    handle.child.kill('SIGTERM');
+
+    const exit = await waitForExit(handle.child, 5000);
+    expect(exit.signal).toBeNull();
+    expect(exit.code).toBe(0);
+  }, 15_000);
 });

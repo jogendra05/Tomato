@@ -58,4 +58,19 @@ describe('error format', () => {
     expect(typeof response.body.request_id).toBe('string');
     expect(response.body.request_id.length).toBeGreaterThan(0);
   });
+
+  it('returns 413 PAYLOAD_TOO_LARGE for an oversized JSON body', async () => {
+    const app = createApp();
+    const oversizedBody = JSON.stringify({ payload: 'x'.repeat(120_000) });
+
+    const response = await request(app)
+      .post('/health/live')
+      .set('Content-Type', 'application/json')
+      .send(oversizedBody);
+
+    expect(response.status).toBe(413);
+    expectErrorShape(response.body as ErrorResponseBody);
+    expect(response.body.error.code).toBe('PAYLOAD_TOO_LARGE');
+    expect(response.headers['x-request-id']).toBe(response.body.request_id);
+  });
 });
