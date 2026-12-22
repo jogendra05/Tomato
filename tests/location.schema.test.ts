@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest';
+import { updateLocationSchema } from '../src/modules/riders/location.schema.js';
+
+describe('location request schema', () => {
+  it('accepts a valid ping', () => {
+    expect(updateLocationSchema.parse({ lat: 19.076, lng: 72.8777, sequence: 1042 })).toEqual({
+      lat: 19.076,
+      lng: 72.8777,
+      sequence: 1042,
+    });
+  });
+
+  it('rejects out-of-range coordinates and non-integer sequence', () => {
+    expect(() => updateLocationSchema.parse({ lat: 91, lng: 72.8777, sequence: 1 })).toThrow();
+    expect(() => updateLocationSchema.parse({ lat: 19.076, lng: 181, sequence: 1 })).toThrow();
+    expect(() =>
+      updateLocationSchema.parse({ lat: 19.076, lng: 72.8777, sequence: 1.5 }),
+    ).toThrow();
+  });
+
+  it('accepts coordinate boundaries and sequence zero', () => {
+    expect(updateLocationSchema.parse({ lat: -90, lng: -180, sequence: 0 })).toEqual({
+      lat: -90,
+      lng: -180,
+      sequence: 0,
+    });
+    expect(updateLocationSchema.parse({ lat: 90, lng: 180, sequence: 1 })).toEqual({
+      lat: 90,
+      lng: 180,
+      sequence: 1,
+    });
+  });
+
+  it('rejects missing fields, negative sequence, extra keys, and numeric strings', () => {
+    expect(() => updateLocationSchema.parse({ lat: 19.076, lng: 72.8777 })).toThrow();
+    expect(() => updateLocationSchema.parse({ lng: 72.8777, sequence: 1 })).toThrow();
+    expect(() => updateLocationSchema.parse({ lat: 19.076, lng: 72.8777, sequence: -1 })).toThrow();
+    expect(() =>
+      updateLocationSchema.parse({ lat: 19.076, lng: 72.8777, sequence: 1, extra: true }),
+    ).toThrow();
+    expect(() =>
+      updateLocationSchema.parse({ lat: '19.076', lng: 72.8777, sequence: 1 }),
+    ).toThrow();
+  });
+});
