@@ -7,7 +7,7 @@ Modular monolith for the Tomato food-delivery backend. One codebase and one imag
 
 PostgreSQL is the durable source of truth and is provided by managed Prisma Postgres. Redis holds ephemeral rider location state. Kafka transports asynchronous events. This repository does not run a local PostgreSQL container in the VM Compose stack.
 
-M1 delivers the foundation: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. M2 adds JWT authentication and the evaluator actor hook. Orders, payments, dispatch, tracking, AI support, Kafka consumers, and the transactional outbox relay are later modules.
+M1 delivers the foundation: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. M2 adds JWT authentication and the evaluator actor hook. M3 adds menu reads, idempotent order creation, the order state machine, and the payment webhook. Dispatch, tracking, AI support, Kafka consumers, and the transactional outbox relay are later modules.
 
 ## Prerequisites
 
@@ -82,6 +82,13 @@ The API listens on `PORT` and currently serves:
 - `GET /health/live` — process liveness; does not check PostgreSQL, Redis, or Kafka
 - `GET /health/ready` — returns `503` if a required dependency is unavailable
 - `POST /api/eval/actors` — evaluator actor hook; enabled only when `EVAL_ACTORS_ENABLED=true`. Disabled requests return `404 EVAL_HOOK_DISABLED`.
+- `GET /api/restaurants/:restaurantId/menu` — active menu items with integer paise prices
+- `POST /api/orders` — customer order create; requires `Idempotency-Key`; server prices from menu snapshots
+- `GET /api/orders/:id` — authorized order read
+- `POST /api/orders/:id/status` — legal lifecycle transitions; unpaid accept returns `409 PAYMENT_REQUIRED`
+- `POST /api/payments/webhook` — HMAC-SHA256 over the exact raw body; duplicate event IDs return `409 WEBHOOK_REPLAYED`
+
+Money is integer paise. `19900` means ₹199.00.
 
 The worker validates configuration, logs startup, and stays alive with a referenced keep-alive timer until `SIGTERM` or `SIGINT`. Shutdown is idempotent: repeated signals do not double-disconnect Prisma, Redis, or Kafka. Outbox relay and dispatch loops are not started in M1. The keep-alive does not require Redis or Kafka to be reachable.
 
@@ -118,7 +125,8 @@ Error responses use this shape:
 
 ## Current limitations
 
-- Order, payment, rider-location, dispatch, OpenAPI `/docs`, SSE, and AI support routes are not implemented yet.
-- `POST /api/eval/actors` requires a migrated database. Actor-creation integration tests run when `TOMATO_TEST_DATABASE_URL` points at disposable Postgres.
-- Kafka adapters can connect and ping only. They do not publish domain events or run consumers.
+- Rider-location, dispatch, OpenAPI `/docs`, SSE, and AI support routes are not implemented yet.
+- `POST /api/eval/actors` and M3 order/payment routes require a migrated database. Integration tests run when `TOMATO_TEST_DATABASE_URL` points at disposable Postgres.
+- Kafka adapters can connect and ping only. They do not publish domain events or run consumers. M3 writes outbox rows in the same transactions as order and payment changes; the relay belongs to M5.
+- Payment success never queues dispatch. Restaurant `READY` writes exactly one `dispatch.requested` outbox row.
 - Application Compose still has no PostgreSQL service. The init migration was verified with `prisma migrate deploy` against a disposable local Postgres used only for testing. Do not use `prisma db push`.
