@@ -3,20 +3,22 @@ import { getLogger } from '../observability/logger.js';
 
 export type ShutdownHook = () => Promise<void>;
 
+let shutdownInProgress = false;
+
 export function registerShutdownHooks(options: {
   processName: string;
   server?: Server;
   hooks: ShutdownHook[];
 }): void {
-  let shuttingDown = false;
-
   const shutdown = async (signal: string): Promise<void> => {
-    if (shuttingDown) {
+    if (shutdownInProgress) {
       return;
     }
-    shuttingDown = true;
+    shutdownInProgress = true;
     const logger = getLogger();
     logger.info({ process: options.processName, signal }, 'Shutdown signal received');
+
+    let failed = false;
 
     try {
       if (options.server) {
@@ -36,17 +38,27 @@ export function registerShutdownHooks(options: {
           server.closeIdleConnections();
         });
       }
-
-      for (const hook of options.hooks) {
-        await hook();
-      }
-
-      logger.info({ process: options.processName }, 'Shutdown complete');
-      process.exit(0);
     } catch (error: unknown) {
-      logger.error({ err: error, process: options.processName }, 'Shutdown failed');
+      failed = true;
+      logger.error({ err: error, process: options.processName }, 'HTTP server shutdown failed');
+    }
+
+    for (const hook of options.hooks) {
+      try {
+        await hook();
+      } catch (error: unknown) {
+        failed = true;
+        logger.error({ err: error, process: options.processName }, 'Shutdown hook failed');
+      }
+    }
+
+    if (failed) {
+      logger.error({ process: options.processName }, 'Shutdown failed');
       process.exit(1);
     }
+
+    logger.info({ process: options.processName }, 'Shutdown complete');
+    process.exit(0);
   };
 
   process.on('SIGTERM', () => {

@@ -58,11 +58,31 @@ export async function pingPrisma(client: PrismaClient, timeoutMs: number): Promi
   }
 }
 
+let prismaDisconnectPromise: Promise<void> | undefined;
+
 export async function disconnectPrisma(): Promise<void> {
+  if (prismaDisconnectPromise) {
+    await prismaDisconnectPromise;
+    return;
+  }
   if (!prismaClient) {
     return;
   }
+
   const client = prismaClient;
   prismaClient = undefined;
-  await client.$disconnect();
+
+  prismaDisconnectPromise = (async () => {
+    try {
+      await client.$disconnect();
+    } catch (error: unknown) {
+      getLogger().warn({ err: error }, 'Prisma disconnect failed');
+    }
+  })();
+
+  try {
+    await prismaDisconnectPromise;
+  } finally {
+    prismaDisconnectPromise = undefined;
+  }
 }

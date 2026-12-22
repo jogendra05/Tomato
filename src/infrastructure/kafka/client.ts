@@ -8,6 +8,7 @@ export type KafkaAdapter = {
 };
 
 let kafkaAdapter: KafkaAdapter | undefined;
+let kafkaDisconnectPromise: Promise<void> | undefined;
 
 const kafkaLogCreator: logCreator = () => {
   return ({ level, log }) => {
@@ -93,7 +94,8 @@ export function getKafkaAdapter(options: {
       },
       disconnect: async () => {
         // KafkaJS clients are closed by disconnecting producers/consumers/admin.
-        // M1 does not create long-lived producers or consumers.
+        // M1 does not create long-lived producers or consumers, so this is a
+        // safe no-op when none exist.
       },
     };
   }
@@ -106,10 +108,28 @@ export function peekKafkaAdapter(): KafkaAdapter | undefined {
 }
 
 export async function disconnectKafka(): Promise<void> {
+  if (kafkaDisconnectPromise) {
+    await kafkaDisconnectPromise;
+    return;
+  }
   if (!kafkaAdapter) {
     return;
   }
+
   const adapter = kafkaAdapter;
   kafkaAdapter = undefined;
-  await adapter.disconnect();
+
+  kafkaDisconnectPromise = (async () => {
+    try {
+      await adapter.disconnect();
+    } catch (error: unknown) {
+      getLogger().warn({ err: error }, 'Kafka disconnect failed');
+    }
+  })();
+
+  try {
+    await kafkaDisconnectPromise;
+  } finally {
+    kafkaDisconnectPromise = undefined;
+  }
 }

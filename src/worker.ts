@@ -5,6 +5,8 @@ import { disconnectPrisma, getPrismaClient } from './shared/database/prisma.js';
 import { createLogger, setLogger } from './shared/observability/logger.js';
 import { registerShutdownHooks } from './shared/process/shutdown.js';
 
+const WORKER_KEEP_ALIVE_INTERVAL_MS = 60_000;
+
 async function main(): Promise<void> {
   const env = loadEnv();
   const logger = createLogger({ level: env.LOG_LEVEL, name: 'tomato-worker' });
@@ -24,13 +26,22 @@ async function main(): Promise<void> {
 
   logger.info('Worker process started and waiting; outbox and dispatch loops are not active in M1');
 
+  // A referenced timer is required: an unresolved Promise and signal listeners
+  // do not keep the Node.js event loop alive when M1 has no consumers.
+  const keepAliveTimer = setInterval(() => {
+    // Idle M1 keep-alive. Outbox relay and dispatch loops start in later modules.
+  }, WORKER_KEEP_ALIVE_INTERVAL_MS);
+
   registerShutdownHooks({
     processName: 'worker',
-    hooks: [disconnectKafka, disconnectRedis, disconnectPrisma],
-  });
-
-  await new Promise<void>(() => {
-    // Keep the worker alive until a shutdown signal arrives.
+    hooks: [
+      async () => {
+        clearInterval(keepAliveTimer);
+      },
+      disconnectKafka,
+      disconnectRedis,
+      disconnectPrisma,
+    ],
   });
 }
 
