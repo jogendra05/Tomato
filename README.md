@@ -58,7 +58,7 @@ npm run start:worker
 
 ## Migrations
 
-**Do not run migrations until `DATABASE_URL` and `DIRECT_URL` are configured.** M1 writes the schema and `prisma/migrations/20261222110000_init/migration.sql` but does not apply them.
+M1 writes the schema and `prisma/migrations/20261222110000_init/migration.sql`. Apply migrations only after `DATABASE_URL` and `DIRECT_URL` are configured. The init migration was verified with `prisma migrate deploy` against a disposable local Postgres used only for testing.
 
 When a database is available:
 
