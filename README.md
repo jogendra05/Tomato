@@ -7,7 +7,7 @@ Modular monolith for the Tomato food-delivery backend. One codebase and one imag
 
 PostgreSQL is the durable source of truth and is provided by managed Prisma Postgres. Redis holds ephemeral rider location state. Kafka transports asynchronous events. This repository does not run a local PostgreSQL container in the VM Compose stack.
 
-M1 delivers the foundation: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. M2 adds JWT authentication and the evaluator actor hook. M3 adds menu reads, idempotent order creation, the order state machine, and the payment webhook. Dispatch, tracking, AI support, Kafka consumers, and the transactional outbox relay are later modules.
+M1 delivers the foundation: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. M2 adds JWT authentication and the evaluator actor hook. M3 adds menu reads, idempotent order creation, the order state machine, and the payment webhook. M4 adds rider location ingestion in Redis. Dispatch, tracking, AI support, Kafka consumers, and the transactional outbox relay are later modules.
 
 ## Prerequisites
 
@@ -87,6 +87,7 @@ The API listens on `PORT` and currently serves:
 - `GET /api/orders/:id` — authorized order read
 - `POST /api/orders/:id/status` — legal lifecycle transitions; unpaid accept returns `409 PAYMENT_REQUIRED`
 - `POST /api/payments/webhook` — HMAC-SHA256 over the exact raw body; duplicate event IDs return `409 WEBHOOK_REPLAYED`
+- `POST /api/riders/:id/location` — rider location ping; duplicate or lower `sequence` returns `409 STALE_LOCATION_UPDATE`
 
 Money is integer paise. `19900` means ₹199.00.
 
@@ -125,7 +126,8 @@ Error responses use this shape:
 
 ## Current limitations
 
-- Rider-location, dispatch, OpenAPI `/docs`, SSE, and AI support routes are not implemented yet.
+- Dispatch, OpenAPI `/docs`, SSE, and AI support routes are not implemented yet.
+- Rider location is stored in Redis only. A ping older than 60 seconds is stale for later dispatch eligibility.
 - `POST /api/eval/actors` and M3 order/payment routes require a migrated database. Integration tests run when `TOMATO_TEST_DATABASE_URL` points at disposable Postgres.
 - Kafka adapters can connect and ping only. They do not publish domain events or run consumers. M3 writes outbox rows in the same transactions as order and payment changes; the relay belongs to M5.
 - Payment success never queues dispatch. Restaurant `READY` writes exactly one `dispatch.requested` outbox row.
