@@ -1,0 +1,63 @@
+import { SignJWT, jwtVerify } from 'jose';
+import type { Env } from '../../config/env.js';
+import { AppError } from '../errors/app-error.js';
+import { isAuthRole, type AuthPrincipal, type AuthRole } from './types.js';
+
+export type JwtConfig = Pick<Env, 'JWT_SECRET' | 'JWT_ISSUER' | 'JWT_AUDIENCE'>;
+
+function secretKey(secret: string): Uint8Array {
+  return new TextEncoder().encode(secret);
+}
+
+export async function signAccessToken(
+  principal: AuthPrincipal,
+  config: JwtConfig,
+  ttlSeconds: number,
+): Promise<string> {
+  return await new SignJWT({ role: principal.role })
+    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+    .setSubject(principal.userId)
+    .setIssuer(config.JWT_ISSUER)
+    .setAudience(config.JWT_AUDIENCE)
+    .setIssuedAt()
+    .setExpirationTime(`${ttlSeconds}s`)
+    .sign(secretKey(config.JWT_SECRET));
+}
+
+export async function verifyAccessToken(token: string, config: JwtConfig): Promise<AuthPrincipal> {
+  try {
+    const { payload } = await jwtVerify(token, secretKey(config.JWT_SECRET), {
+      issuer: config.JWT_ISSUER,
+      audience: config.JWT_AUDIENCE,
+    });
+
+    if (typeof payload.sub !== 'string' || payload.sub.length === 0 || !isAuthRole(payload.role)) {
+      throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is invalid.');
+    }
+
+    return {
+      userId: payload.sub,
+      role: payload.role,
+    };
+  } catch (error: unknown) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+    throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is invalid.');
+  }
+}
+
+export function readBearerToken(headerValue: string | undefined): string {
+  if (!headerValue) {
+    throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is missing.');
+  }
+
+  const [scheme, token, extra] = headerValue.split(' ');
+  if (scheme !== 'Bearer' || !token || extra) {
+    throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is invalid.');
+  }
+
+  return token;
+}
+
+export type { AuthRole };
