@@ -82,7 +82,7 @@ The API listens on `PORT` and currently serves:
 - `GET /health/live` — process liveness; does not check PostgreSQL, Redis, or Kafka
 - `GET /health/ready` — returns `503` if a required dependency is unavailable
 
-The worker validates configuration, logs startup, and waits. Outbox relay and dispatch loops are not started in M1.
+The worker validates configuration, logs startup, and stays alive with a referenced keep-alive timer until `SIGTERM` or `SIGINT`. Shutdown is idempotent: repeated signals do not double-disconnect Prisma, Redis, or Kafka. Outbox relay and dispatch loops are not started in M1. The keep-alive does not require Redis or Kafka to be reachable.
 
 ## Docker Compose
 
@@ -93,6 +93,8 @@ docker compose up --build
 ```
 
 Redis and Kafka stay on the private Compose network. Only the API HTTP port is published.
+
+Kafka is configured with `KAFKA_LOG_DIRS=/var/lib/kafka/data` so broker logs persist on the `kafka-data` volume across container recreation. The Redis client reconnects automatically with a capped delay; after Redis returns, `GET /health/ready` can succeed without restarting the API.
 
 The API and worker containers still need `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, and `WEBHOOK_SECRET` from `.env` or the host environment.
 
@@ -117,4 +119,4 @@ Error responses use this shape:
 
 - Business routes (`/api/...`), JWT auth, OpenAPI `/docs`, SSE, and AI support are not implemented yet.
 - Kafka adapters can connect and ping only. They do not publish domain events or run consumers.
-- The init migration has not been applied in this workspace because no database URL is configured.
+- Application Compose still has no PostgreSQL service. The init migration was verified with `prisma migrate deploy` against a disposable local Postgres used only for testing. Do not use `prisma db push`.
