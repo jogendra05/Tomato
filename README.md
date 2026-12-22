@@ -7,7 +7,7 @@ Modular monolith for the Tomato food-delivery backend. One codebase and one imag
 
 PostgreSQL is the durable source of truth and is provided by managed Prisma Postgres. Redis holds ephemeral rider location state. Kafka transports asynchronous events. This repository does not run a local PostgreSQL container in the VM Compose stack.
 
-M1 delivers the foundation only: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. Auth, orders, payments, dispatch, tracking, AI support, Kafka consumers, and the transactional outbox relay are later modules.
+M1 delivers the foundation: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. M2 adds JWT authentication and the evaluator actor hook. Orders, payments, dispatch, tracking, AI support, Kafka consumers, and the transactional outbox relay are later modules.
 
 ## Prerequisites
 
@@ -81,6 +81,7 @@ The API listens on `PORT` and currently serves:
 
 - `GET /health/live` — process liveness; does not check PostgreSQL, Redis, or Kafka
 - `GET /health/ready` — returns `503` if a required dependency is unavailable
+- `POST /api/eval/actors` — evaluator actor hook; enabled only when `EVAL_ACTORS_ENABLED=true`. Disabled requests return `404 EVAL_HOOK_DISABLED`.
 
 The worker validates configuration, logs startup, and stays alive with a referenced keep-alive timer until `SIGTERM` or `SIGINT`. Shutdown is idempotent: repeated signals do not double-disconnect Prisma, Redis, or Kafka. Outbox relay and dispatch loops are not started in M1. The keep-alive does not require Redis or Kafka to be reachable.
 
@@ -117,6 +118,7 @@ Error responses use this shape:
 
 ## Current limitations
 
-- Business routes (`/api/...`), JWT auth, OpenAPI `/docs`, SSE, and AI support are not implemented yet.
+- Order, payment, rider-location, dispatch, OpenAPI `/docs`, SSE, and AI support routes are not implemented yet.
+- `POST /api/eval/actors` requires a migrated database. Actor-creation integration tests run when `TOMATO_TEST_DATABASE_URL` points at disposable Postgres.
 - Kafka adapters can connect and ping only. They do not publish domain events or run consumers.
 - Application Compose still has no PostgreSQL service. The init migration was verified with `prisma migrate deploy` against a disposable local Postgres used only for testing. Do not use `prisma db push`.
