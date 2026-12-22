@@ -16,6 +16,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
     "lint": "eslint src tests vitest.config.ts",
+    "pretest": "npm run build",
     "test": "vitest run",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
