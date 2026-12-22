@@ -41,17 +41,19 @@ async function main(): Promise<void> {
   });
 
   const server = createServer(app);
-  await new Promise<void>((resolve) => {
-    server.listen(env.PORT, () => {
-      logger.info({ port: env.PORT }, 'API process listening');
-      resolve();
-    });
-  });
-
   registerShutdownHooks({
     processName: 'api',
     server,
     hooks: [disconnectKafka, disconnectRedis, disconnectPrisma],
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(env.PORT, () => {
+      server.off('error', reject);
+      logger.info({ port: env.PORT }, 'API process listening');
+      resolve();
+    });
   });
 }
 

@@ -3,22 +3,66 @@ import { getLogger } from '../observability/logger.js';
 
 export type ShutdownHook = () => Promise<void>;
 
+const SHUTDOWN_WATCHDOG_MS = 8000;
+
 let shutdownInProgress = false;
+let stdioGuardsInstalled = false;
+
+function ignoreStdioError(error: NodeJS.ErrnoException): void {
+  if (
+    error.code === 'EPIPE' ||
+    error.code === 'ECONNRESET' ||
+    error.code === 'ERR_STREAM_DESTROYED'
+  ) {
+    return;
+  }
+}
+
+function installStdioGuards(): void {
+  if (stdioGuardsInstalled) {
+    return;
+  }
+  stdioGuardsInstalled = true;
+  process.stdout.on('error', ignoreStdioError);
+  process.stderr.on('error', ignoreStdioError);
+}
+
+function safeLog(level: 'info' | 'error', payload: object, message: string): void {
+  try {
+    getLogger()[level](payload, message);
+  } catch {
+    // Shutdown must continue even if logging fails.
+  }
+}
+
+function forceExit(code: number): void {
+  try {
+    process.exit(code);
+  } catch {
+    process.kill(process.pid, 'SIGKILL');
+  }
+}
 
 export function registerShutdownHooks(options: {
   processName: string;
   server?: Server;
   hooks: ShutdownHook[];
 }): void {
+  installStdioGuards();
+
   const shutdown = async (signal: string): Promise<void> => {
     if (shutdownInProgress) {
       return;
     }
     shutdownInProgress = true;
-    const logger = getLogger();
-    logger.info({ process: options.processName, signal }, 'Shutdown signal received');
+
+    const watchdog = setTimeout(() => {
+      forceExit(1);
+      process.kill(process.pid, 'SIGKILL');
+    }, SHUTDOWN_WATCHDOG_MS);
 
     let failed = false;
+    safeLog('info', { process: options.processName, signal }, 'Shutdown signal received');
 
     try {
       if (options.server) {
@@ -40,7 +84,7 @@ export function registerShutdownHooks(options: {
       }
     } catch (error: unknown) {
       failed = true;
-      logger.error({ err: error, process: options.processName }, 'HTTP server shutdown failed');
+      safeLog('error', { err: error, process: options.processName }, 'HTTP server shutdown failed');
     }
 
     for (const hook of options.hooks) {
@@ -48,17 +92,20 @@ export function registerShutdownHooks(options: {
         await hook();
       } catch (error: unknown) {
         failed = true;
-        logger.error({ err: error, process: options.processName }, 'Shutdown hook failed');
+        safeLog('error', { err: error, process: options.processName }, 'Shutdown hook failed');
       }
     }
 
+    clearTimeout(watchdog);
+
     if (failed) {
-      logger.error({ process: options.processName }, 'Shutdown failed');
-      process.exit(1);
+      safeLog('error', { process: options.processName }, 'Shutdown failed');
+      forceExit(1);
+      return;
     }
 
-    logger.info({ process: options.processName }, 'Shutdown complete');
-    process.exit(0);
+    safeLog('info', { process: options.processName }, 'Shutdown complete');
+    forceExit(0);
   };
 
   process.on('SIGTERM', () => {

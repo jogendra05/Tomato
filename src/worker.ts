@@ -24,8 +24,6 @@ async function main(): Promise<void> {
     logLevel: env.LOG_LEVEL,
   });
 
-  logger.info('Worker process started and waiting; outbox and dispatch loops are not active in M1');
-
   // A referenced timer is required: an unresolved Promise and signal listeners
   // do not keep the Node.js event loop alive when M1 has no consumers.
   const keepAliveTimer = setInterval(() => {
@@ -43,6 +41,8 @@ async function main(): Promise<void> {
       disconnectPrisma,
     ],
   });
+
+  logger.info('Worker process started and waiting; outbox and dispatch loops are not active in M1');
 }
 
 main().catch((error: unknown) => {

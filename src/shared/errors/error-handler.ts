@@ -38,6 +38,19 @@ function isJsonSyntaxError(error: unknown): boolean {
   );
 }
 
+function isPayloadTooLargeError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+
+  const candidate = error as { status?: unknown; statusCode?: unknown; type?: unknown };
+  return (
+    candidate.type === 'entity.too.large' ||
+    candidate.status === 413 ||
+    candidate.statusCode === 413
+  );
+}
+
 export function notFoundHandler(req: Request, res: Response): void {
   res
     .status(404)
@@ -76,6 +89,15 @@ export function errorHandler(err: unknown, req: Request, res: Response, next: Ne
     res
       .status(400)
       .json(toErrorBody('MALFORMED_JSON', 'Request body is not valid JSON.', [], requestId));
+    return;
+  }
+
+  if (isPayloadTooLargeError(err)) {
+    res
+      .status(413)
+      .json(
+        toErrorBody('PAYLOAD_TOO_LARGE', 'Request body exceeds the allowed size.', [], requestId),
+      );
     return;
   }
 
