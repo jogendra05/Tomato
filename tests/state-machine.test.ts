@@ -116,4 +116,46 @@ describe('order state machine', () => {
     });
     expect(decision).toMatchObject({ kind: 'reject', code: 'INVALID_ORDER_TRANSITION' });
   });
+
+  it('returns 403 to a foreign customer before revealing PLACED status', () => {
+    const foreignCustomer = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const invalid = decideTransition({
+      order: { ...placedUnpaid, paymentStatus: 'SUCCEEDED' },
+      actor: { userId: foreignCustomer, role: 'CUSTOMER' },
+      nextStatus: 'READY',
+    });
+    const otherwiseValid = decideTransition({
+      order: { ...placedUnpaid, paymentStatus: 'SUCCEEDED' },
+      actor: { userId: foreignCustomer, role: 'CUSTOMER' },
+      nextStatus: 'ACCEPTED',
+    });
+
+    expect(invalid).toMatchObject({ kind: 'reject', statusCode: 403, code: 'FORBIDDEN' });
+    expect(otherwiseValid).toMatchObject({ kind: 'reject', statusCode: 403, code: 'FORBIDDEN' });
+    if (invalid.kind === 'reject') {
+      expect(invalid.message).not.toMatch(/PLACED/);
+    }
+    if (otherwiseValid.kind === 'reject') {
+      expect(otherwiseValid.message).not.toMatch(/PLACED/);
+    }
+  });
+
+  it('returns 403 to an unassigned rider before revealing PLACED status', () => {
+    const invalid = decideTransition({
+      order: { ...placedUnpaid, paymentStatus: 'SUCCEEDED' },
+      actor: { userId: riderId, role: 'RIDER' },
+      nextStatus: 'READY',
+    });
+    const otherwiseValid = decideTransition({
+      order: { ...placedUnpaid, paymentStatus: 'SUCCEEDED' },
+      actor: { userId: riderId, role: 'RIDER' },
+      nextStatus: 'ACCEPTED',
+    });
+
+    expect(invalid).toMatchObject({ kind: 'reject', statusCode: 403, code: 'FORBIDDEN' });
+    expect(otherwiseValid).toMatchObject({ kind: 'reject', statusCode: 403, code: 'FORBIDDEN' });
+    if (invalid.kind === 'reject') {
+      expect(invalid.message).not.toMatch(/PLACED/);
+    }
+  });
 });

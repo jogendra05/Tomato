@@ -18,17 +18,28 @@ describe('location request schema', () => {
     ).toThrow();
   });
 
-  it('accepts coordinate boundaries and sequence zero', () => {
-    expect(updateLocationSchema.parse({ lat: -90, lng: -180, sequence: 0 })).toEqual({
-      lat: -90,
+  it('accepts Redis GEO latitude bounds, longitude bounds, and sequence zero', () => {
+    expect(updateLocationSchema.parse({ lat: -85.05112878, lng: -180, sequence: 0 })).toEqual({
+      lat: -85.05112878,
       lng: -180,
       sequence: 0,
     });
-    expect(updateLocationSchema.parse({ lat: 90, lng: 180, sequence: 1 })).toEqual({
-      lat: 90,
+    expect(updateLocationSchema.parse({ lat: 85.05112878, lng: 180, sequence: 1 })).toEqual({
+      lat: 85.05112878,
       lng: 180,
       sequence: 1,
     });
+  });
+
+  it('rejects latitudes outside the Redis GEO range including ±90', () => {
+    expect(() => updateLocationSchema.parse({ lat: 90, lng: 72.8777, sequence: 1 })).toThrow();
+    expect(() => updateLocationSchema.parse({ lat: -90, lng: 72.8777, sequence: 1 })).toThrow();
+    expect(() =>
+      updateLocationSchema.parse({ lat: 85.05112879, lng: 72.8777, sequence: 1 }),
+    ).toThrow();
+    expect(() =>
+      updateLocationSchema.parse({ lat: -85.05112879, lng: 72.8777, sequence: 1 }),
+    ).toThrow();
   });
 
   it('rejects missing fields, negative sequence, extra keys, and numeric strings', () => {
