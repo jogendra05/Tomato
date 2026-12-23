@@ -35,6 +35,10 @@ export function decideTransition(options: {
 }): TransitionDecision {
   const { order, actor, nextStatus, reason } = options;
 
+  if (!isOrderParty(order, actor)) {
+    return forbidden();
+  }
+
   if (order.status === nextStatus) {
     const unauthorized = authorizeNoop(order, actor, nextStatus);
     if (unauthorized) {
@@ -181,6 +185,22 @@ function authorizeNoop(
   }
 
   return forbidden();
+}
+
+function isOrderParty(order: TransitionOrder, actor: TransitionActor): boolean {
+  if (actor.role === 'ADMIN') {
+    return true;
+  }
+  if (actor.role === 'CUSTOMER') {
+    return actor.userId === order.customerId;
+  }
+  if (actor.role === 'RESTAURANT') {
+    return actor.userId === order.restaurantId;
+  }
+  if (actor.role === 'RIDER') {
+    return actor.userId === order.assignedRiderId;
+  }
+  return false;
 }
 
 function forbidden(): TransitionDecision {

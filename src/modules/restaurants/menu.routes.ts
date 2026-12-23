@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { AppError } from '../../shared/errors/app-error.js';
+import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
 
 const restaurantIdSchema = z.string().uuid();
@@ -38,10 +39,10 @@ export function createMenuRouter(prisma: PrismaClient): Router {
           })),
         });
       } catch (error: unknown) {
-        if (error instanceof AppError) {
-          throw error;
-        }
-        throw new AppError(503, 'DEPENDENCY_UNAVAILABLE', 'Menu read is temporarily unavailable.');
+        rethrowMappedError(error, {
+          operation: 'menu.read',
+          unavailableMessage: 'Menu read is temporarily unavailable.',
+        });
       }
     }),
   );

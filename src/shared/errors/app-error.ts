@@ -12,8 +12,9 @@ export class AppError extends Error {
     message: string,
     details: ErrorDetails = [],
     expose = true,
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    super(message, options);
     this.name = 'AppError';
     this.statusCode = statusCode;
     this.code = code;

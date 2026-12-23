@@ -1,7 +1,14 @@
-import type { PrismaClient } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import type { Env } from '../../config/env.js';
 import { signAccessToken } from '../../shared/auth/jwt.js';
 import { AppError } from '../../shared/errors/app-error.js';
+import { rethrowMappedError } from '../../shared/errors/map-error.js';
+import {
+  REDIS_GEO_MAX_LATITUDE,
+  REDIS_GEO_MIN_LATITUDE,
+  wrapLongitude,
+} from '../../shared/geo/coordinates.js';
 import type { EvalActorsRequest, EvalActorsResponse } from './eval-actors.schema.js';
 
 const DEMO_MENU_ITEMS = [
@@ -9,14 +16,38 @@ const DEMO_MENU_ITEMS = [
   { name: 'Demo Snack', pricePaise: 9900 },
 ] as const;
 
-function restaurantCoordinate(
+const EVAL_ACTORS_TRANSACTION_TIMEOUT_MS = 15_000;
+const EVAL_ACTORS_TRANSACTION_MAX_WAIT_MS = 5_000;
+const CREATE_MANY_CHUNK_SIZE = 250;
+
+export function restaurantCoordinate(
   near: { lat: number; lng: number },
   index: number,
 ): { lat: number; lng: number } {
+  const step = 0.001;
+  const originLat = Math.min(REDIS_GEO_MAX_LATITUDE, Math.max(REDIS_GEO_MIN_LATITUDE, near.lat));
+  let lat = originLat + index * step;
+  if (lat > REDIS_GEO_MAX_LATITUDE) {
+    lat = REDIS_GEO_MAX_LATITUDE - (lat - REDIS_GEO_MAX_LATITUDE);
+  }
+  if (lat < REDIS_GEO_MIN_LATITUDE) {
+    lat = REDIS_GEO_MIN_LATITUDE + (REDIS_GEO_MIN_LATITUDE - lat);
+  }
+  lat = Math.min(REDIS_GEO_MAX_LATITUDE, Math.max(REDIS_GEO_MIN_LATITUDE, lat));
+
   return {
-    lat: near.lat + index * 0.001,
-    lng: near.lng + index * 0.001,
+    lat,
+    lng: wrapLongitude(near.lng + index * step),
   };
+}
+
+async function createManyInChunks<T>(
+  rows: T[],
+  insert: (chunk: T[]) => Promise<unknown>,
+): Promise<void> {
+  for (let offset = 0; offset < rows.length; offset += CREATE_MANY_CHUNK_SIZE) {
+    await insert(rows.slice(offset, offset + CREATE_MANY_CHUNK_SIZE));
+  }
 }
 
 export async function createEvalActors(
@@ -25,91 +56,79 @@ export async function createEvalActors(
   request: EvalActorsRequest,
 ): Promise<EvalActorsResponse> {
   try {
-    const created = await prisma.$transaction(async (tx) => {
-      const riders: Array<{ id: string; capacity: number }> = [];
-      const restaurants: Array<{ id: string }> = [];
-      const customers: Array<{ id: string }> = [];
+    const riderIds = Array.from({ length: request.riders }, () => randomUUID());
+    const restaurantIds = Array.from({ length: request.restaurants }, () => randomUUID());
+    const customerIds = Array.from({ length: request.customers }, () => randomUUID());
 
-      for (let index = 0; index < request.riders; index += 1) {
-        const user = await tx.user.create({
-          data: {
-            role: 'RIDER',
-            rider: {
-              create: {
-                capacity: request.rider_capacity,
-              },
-            },
-          },
-        });
-        riders.push({ id: user.id, capacity: request.rider_capacity });
-      }
-
-      for (let index = 0; index < request.restaurants; index += 1) {
-        const coordinate = restaurantCoordinate(request.near, index);
-        const user = await tx.user.create({
-          data: {
-            role: 'RESTAURANT',
-            restaurant: {
-              create: {
-                name: `Eval Restaurant ${index + 1}`,
-                lat: coordinate.lat,
-                lng: coordinate.lng,
-                menuItems: {
-                  create: DEMO_MENU_ITEMS.map((item) => ({
-                    name: item.name,
-                    pricePaise: item.pricePaise,
-                    isAvailable: true,
-                  })),
-                },
-              },
-            },
-          },
-        });
-        restaurants.push({ id: user.id });
-      }
-
-      for (let index = 0; index < request.customers; index += 1) {
-        const user = await tx.user.create({
-          data: {
-            role: 'CUSTOMER',
-            customer: {
-              create: {},
-            },
-          },
-        });
-        customers.push({ id: user.id });
-      }
-
-      return { riders, restaurants, customers };
+    const users: Prisma.UserCreateManyInput[] = [
+      ...riderIds.map((id) => ({ id, role: 'RIDER' as const })),
+      ...restaurantIds.map((id) => ({ id, role: 'RESTAURANT' as const })),
+      ...customerIds.map((id) => ({ id, role: 'CUSTOMER' as const })),
+    ];
+    const riders: Prisma.RiderCreateManyInput[] = riderIds.map((userId) => ({
+      userId,
+      capacity: request.rider_capacity,
+    }));
+    const restaurants: Prisma.RestaurantCreateManyInput[] = restaurantIds.map((userId, index) => {
+      const coordinate = restaurantCoordinate(request.near, index);
+      return {
+        userId,
+        name: `Eval Restaurant ${index + 1}`,
+        lat: coordinate.lat,
+        lng: coordinate.lng,
+      };
     });
+    const customers: Prisma.CustomerCreateManyInput[] = customerIds.map((userId) => ({ userId }));
+    const menuItems: Prisma.MenuItemCreateManyInput[] = restaurantIds.flatMap((restaurantId) =>
+      DEMO_MENU_ITEMS.map((item) => ({
+        restaurantId,
+        name: item.name,
+        pricePaise: item.pricePaise,
+        isAvailable: true,
+      })),
+    );
 
-    const [riders, restaurants, customers] = await Promise.all([
+    await prisma.$transaction(
+      async (tx) => {
+        await createManyInChunks(users, (chunk) => tx.user.createMany({ data: chunk }));
+        await createManyInChunks(riders, (chunk) => tx.rider.createMany({ data: chunk }));
+        await createManyInChunks(restaurants, (chunk) => tx.restaurant.createMany({ data: chunk }));
+        await createManyInChunks(customers, (chunk) => tx.customer.createMany({ data: chunk }));
+        await createManyInChunks(menuItems, (chunk) => tx.menuItem.createMany({ data: chunk }));
+      },
+      {
+        timeout: EVAL_ACTORS_TRANSACTION_TIMEOUT_MS,
+        maxWait: EVAL_ACTORS_TRANSACTION_MAX_WAIT_MS,
+      },
+    );
+
+    const [signedRiders, signedRestaurants, signedCustomers] = await Promise.all([
       Promise.all(
-        created.riders.map(async (rider) => ({
-          id: rider.id,
+        riderIds.map(async (id) => ({
+          id,
           token: await signAccessToken(
-            { userId: rider.id, role: 'RIDER' },
+            { userId: id, role: 'RIDER' },
             env,
             env.EVAL_TOKEN_TTL_SECONDS,
           ),
-          capacity: rider.capacity,
+          capacity: request.rider_capacity,
         })),
       ),
       Promise.all(
-        created.restaurants.map(async (restaurant) => ({
-          id: restaurant.id,
+        restaurantIds.map(async (id) => ({
+          id,
           token: await signAccessToken(
-            { userId: restaurant.id, role: 'RESTAURANT' },
+            { userId: id, role: 'RESTAURANT' },
             env,
             env.EVAL_TOKEN_TTL_SECONDS,
           ),
         })),
       ),
       Promise.all(
-        created.customers.map(async (customer) => ({
-          id: customer.id,
+        customerIds.map(async (id) => ({
+          id,
           token: await signAccessToken(
-            { userId: customer.id, role: 'CUSTOMER' },
+            { userId: id, role: 'CUSTOMER' },
             env,
             env.EVAL_TOKEN_TTL_SECONDS,
           ),
@@ -117,11 +136,18 @@ export async function createEvalActors(
       ),
     ]);
 
-    return { riders, restaurants, customers };
+    return {
+      riders: signedRiders,
+      restaurants: signedRestaurants,
+      customers: signedCustomers,
+    };
   } catch (error: unknown) {
     if (error instanceof AppError) {
       throw error;
     }
-    throw new AppError(503, 'DEPENDENCY_UNAVAILABLE', 'Actor creation is temporarily unavailable.');
+    rethrowMappedError(error, {
+      operation: 'eval.actors.create',
+      unavailableMessage: 'Actor creation is temporarily unavailable.',
+    });
   }
 }

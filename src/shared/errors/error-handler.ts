@@ -68,7 +68,7 @@ export function errorHandler(err: unknown, req: Request, res: Response, next: Ne
 
   if (isAppError(err)) {
     if (err.statusCode >= 500) {
-      logger.error({ err, request_id: requestId, code: err.code }, err.message);
+      logger.error({ err, cause: err.cause, request_id: requestId, code: err.code }, err.message);
     }
     res.status(err.statusCode).json(toErrorBody(err.code, err.message, err.details, requestId));
     return;

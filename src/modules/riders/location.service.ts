@@ -3,6 +3,7 @@ import type { Redis } from 'ioredis';
 import { applyLocationUpdate } from '../../infrastructure/redis/location-update.js';
 import { connectRedis } from '../../infrastructure/redis/client.js';
 import { AppError } from '../../shared/errors/app-error.js';
+import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import type { UpdateLocationRequest } from './location.schema.js';
 
 export type LocationAcceptedDto = {
@@ -26,14 +27,10 @@ export async function updateRiderLocation(
       throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
     }
   } catch (error: unknown) {
-    if (error instanceof AppError) {
-      throw error;
-    }
-    throw new AppError(
-      503,
-      'DEPENDENCY_UNAVAILABLE',
-      'Location update is temporarily unavailable.',
-    );
+    rethrowMappedError(error, {
+      operation: 'rider.location.lookup',
+      unavailableMessage: 'Location update is temporarily unavailable.',
+    });
   }
 
   try {
@@ -57,13 +54,9 @@ export async function updateRiderLocation(
       sequence: request.sequence,
     };
   } catch (error: unknown) {
-    if (error instanceof AppError) {
-      throw error;
-    }
-    throw new AppError(
-      503,
-      'DEPENDENCY_UNAVAILABLE',
-      'Location update is temporarily unavailable.',
-    );
+    rethrowMappedError(error, {
+      operation: 'rider.location.update',
+      unavailableMessage: 'Location update is temporarily unavailable.',
+    });
   }
 }

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Prisma, type OrderStatus, type PrismaClient } from '@prisma/client';
 import { AppError } from '../../shared/errors/app-error.js';
+import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import type { AuthPrincipal } from '../../shared/auth/types.js';
 import { toOrderDto, type OrderDto } from './order.dto.js';
 import type { CreateOrderRequest, UpdateOrderStatusRequest } from './order.schema.js';
@@ -8,6 +9,13 @@ import { insertOrderEvent, insertOutboxEvent } from './outbox.js';
 import { decideTransition } from './state-machine.js';
 
 const orderInclude = { items: true } as const;
+export const POSTGRES_INT4_MAX = 2_147_483_647;
+
+function assertPaiseFitsInt4(value: number): void {
+  if (!Number.isInteger(value) || value < 0 || value > POSTGRES_INT4_MAX) {
+    throw new AppError(422, 'VALIDATION_ERROR', 'Order total exceeds the supported amount.');
+  }
+}
 
 function hashRequest(body: CreateOrderRequest): string {
   return createHash('sha256').update(JSON.stringify(body)).digest('hex');
@@ -17,11 +25,8 @@ function isUniqueConflict(error: unknown): boolean {
   return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
 }
 
-function rethrowPersistenceFailure(error: unknown, message: string): never {
-  if (error instanceof AppError) {
-    throw error;
-  }
-  throw new AppError(503, 'DEPENDENCY_UNAVAILABLE', message);
+function rethrowPersistenceFailure(error: unknown, operation: string, message: string): never {
+  rethrowMappedError(error, { operation, unavailableMessage: message });
 }
 
 async function loadOrderDto(prisma: PrismaClient | Prisma.TransactionClient, orderId: string) {
@@ -80,7 +85,10 @@ export async function createOrder(
           throw new AppError(422, 'VALIDATION_ERROR', 'One or more menu items are unavailable.');
         }
         const lineTotal = menuItem.pricePaise * item.quantity;
+        assertPaiseFitsInt4(menuItem.pricePaise);
+        assertPaiseFitsInt4(lineTotal);
         totalPaise += lineTotal;
+        assertPaiseFitsInt4(totalPaise);
         return {
           menuItemId: menuItem.id,
           nameSnapshot: menuItem.name,
@@ -167,10 +175,14 @@ export async function createOrder(
         }
         return await loadOrderDto(prisma, raced.orderId);
       } catch (recoveryError: unknown) {
-        rethrowPersistenceFailure(recoveryError, 'Order creation is temporarily unavailable.');
+        rethrowPersistenceFailure(
+          recoveryError,
+          'order.create.idempotency_recovery',
+          'Order creation is temporarily unavailable.',
+        );
       }
     }
-    throw new AppError(503, 'DEPENDENCY_UNAVAILABLE', 'Order creation is temporarily unavailable.');
+    rethrowPersistenceFailure(error, 'order.create', 'Order creation is temporarily unavailable.');
   }
 }
 
@@ -200,7 +212,7 @@ export async function getOrder(
 
     return toOrderDto(order);
   } catch (error: unknown) {
-    rethrowPersistenceFailure(error, 'Order read is temporarily unavailable.');
+    rethrowPersistenceFailure(error, 'order.read', 'Order read is temporarily unavailable.');
   }
 }
 
@@ -248,16 +260,17 @@ export async function updateOrderStatus(
       await applyForwardTransition(tx, order.id, decision.nextStatus);
     });
   } catch (error: unknown) {
-    if (error instanceof AppError) {
-      throw error;
-    }
-    throw new AppError(503, 'DEPENDENCY_UNAVAILABLE', 'Order update is temporarily unavailable.');
+    rethrowPersistenceFailure(error, 'order.update', 'Order update is temporarily unavailable.');
   }
 
   try {
     return await loadOrderDto(prisma, orderId);
   } catch (error: unknown) {
-    rethrowPersistenceFailure(error, 'Order update is temporarily unavailable.');
+    rethrowPersistenceFailure(
+      error,
+      'order.update.read',
+      'Order update is temporarily unavailable.',
+    );
   }
 }
 

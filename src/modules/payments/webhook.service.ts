@@ -2,6 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import type { Env } from '../../config/env.js';
 import { AppError } from '../../shared/errors/app-error.js';
+import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
 import { z } from 'zod';
 
@@ -147,14 +148,10 @@ export async function processPaymentWebhook(
       }
     });
   } catch (error: unknown) {
-    if (error instanceof AppError) {
-      throw error;
-    }
-    throw new AppError(
-      503,
-      'DEPENDENCY_UNAVAILABLE',
-      'Payment processing is temporarily unavailable.',
-    );
+    rethrowMappedError(error, {
+      operation: 'payment.webhook',
+      unavailableMessage: 'Payment processing is temporarily unavailable.',
+    });
   }
 
   return { received: true };

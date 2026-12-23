@@ -3,6 +3,8 @@ import type { Env } from '../../config/env.js';
 import { AppError } from '../errors/app-error.js';
 import { isAuthRole, type AuthPrincipal, type AuthRole } from './types.js';
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 export type JwtConfig = Pick<Env, 'JWT_SECRET' | 'JWT_ISSUER' | 'JWT_AUDIENCE'>;
 
 function secretKey(secret: string): Uint8Array {
@@ -29,9 +31,15 @@ export async function verifyAccessToken(token: string, config: JwtConfig): Promi
     const { payload } = await jwtVerify(token, secretKey(config.JWT_SECRET), {
       issuer: config.JWT_ISSUER,
       audience: config.JWT_AUDIENCE,
+      algorithms: ['HS256'],
+      requiredClaims: ['exp', 'sub'],
     });
 
-    if (typeof payload.sub !== 'string' || payload.sub.length === 0 || !isAuthRole(payload.role)) {
+    if (
+      typeof payload.sub !== 'string' ||
+      !UUID_PATTERN.test(payload.sub) ||
+      !isAuthRole(payload.role)
+    ) {
       throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is invalid.');
     }
 
