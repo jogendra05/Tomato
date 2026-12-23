@@ -1,5 +1,6 @@
 import { Kafka, logLevel, type KafkaConfig, type logCreator } from 'kafkajs';
 import { getLogger } from '../../shared/observability/logger.js';
+import { disconnectKafkaProducer } from './producer.js';
 
 export type KafkaAdapter = {
   kafka: Kafka;
@@ -93,9 +94,7 @@ export function getKafkaAdapter(options: {
         }
       },
       disconnect: async () => {
-        // KafkaJS clients are closed by disconnecting producers/consumers/admin.
-        // M1 does not create long-lived producers or consumers, so this is a
-        // safe no-op when none exist.
+        await disconnectKafkaProducer();
       },
     };
   }

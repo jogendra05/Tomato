@@ -4,37 +4,37 @@ import { disconnectRedis, getRedisClient } from './infrastructure/redis/client.j
 import { disconnectPrisma, getPrismaClient } from './shared/database/prisma.js';
 import { createLogger, setLogger } from './shared/observability/logger.js';
 import { registerShutdownHooks } from './shared/process/shutdown.js';
-
-const WORKER_KEEP_ALIVE_INTERVAL_MS = 60_000;
+import { startOutboxRelay } from './workers/outbox-relay.worker.js';
 
 async function main(): Promise<void> {
   const env = loadEnv();
   const logger = createLogger({ level: env.LOG_LEVEL, name: 'tomato-worker' });
   setLogger(logger);
 
-  getPrismaClient({
+  const prisma = getPrismaClient({
     databaseUrl: env.DATABASE_URL,
     connectionLimit: env.WORKER_DB_CONNECTION_LIMIT,
     role: 'worker',
   });
   getRedisClient(env.REDIS_URL);
-  getKafkaAdapter({
+  const kafka = getKafkaAdapter({
     brokers: env.KAFKA_BROKERS,
     clientId: `${env.KAFKA_CLIENT_ID}-worker`,
     logLevel: env.LOG_LEVEL,
   });
 
-  // A referenced timer is required: an unresolved Promise and signal listeners
-  // do not keep the Node.js event loop alive when M1 has no consumers.
-  const keepAliveTimer = setInterval(() => {
-    // Idle M1 keep-alive. Outbox relay and dispatch loops start in later modules.
-  }, WORKER_KEEP_ALIVE_INTERVAL_MS);
+  const relay = startOutboxRelay({
+    prisma,
+    kafka: kafka.kafka,
+    env,
+    workerId: `worker-${process.pid}`,
+  });
 
   registerShutdownHooks({
     processName: 'worker',
     hooks: [
       async () => {
-        clearInterval(keepAliveTimer);
+        await relay.stop();
       },
       disconnectKafka,
       disconnectRedis,
@@ -42,7 +42,7 @@ async function main(): Promise<void> {
     ],
   });
 
-  logger.info('Worker process started and waiting; outbox and dispatch loops are not active in M1');
+  logger.info('Worker process started and waiting; outbox relay is active');
 }
 
 main().catch((error: unknown) => {
