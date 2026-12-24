@@ -7,6 +7,7 @@ import type { Env } from './config/env.js';
 import { createEvalActorsRouter } from './modules/actors/eval-actors.routes.js';
 import { createOrderRouter } from './modules/orders/order.routes.js';
 import { createPaymentWebhookRouter } from './modules/payments/webhook.routes.js';
+import { createRiderOfferRouter } from './modules/dispatch/offer.routes.js';
 import { createRiderLocationRouter } from './modules/riders/location.routes.js';
 import { createMenuRouter } from './modules/restaurants/menu.routes.js';
 import { errorHandler, notFoundHandler } from './shared/errors/error-handler.js';
@@ -50,6 +51,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
     app.use(
       '/api/payments',
       createPaymentWebhookRouter({ env: options.env, prisma: options.prisma }),
+    );
+    app.use(
+      '/api/riders',
+      createRiderOfferRouter({
+        env: options.env,
+        prisma: options.prisma,
+      }),
     );
     if (options.redis) {
       app.use(

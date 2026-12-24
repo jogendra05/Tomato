@@ -13,6 +13,7 @@ export async function insertOutboxEvent(
     payload: Record<string, unknown>;
     correlationId?: string;
     causationId?: string;
+    availableAt?: Date;
   },
 ): Promise<void> {
   const eventId = randomUUID();
@@ -22,6 +23,7 @@ export async function insertOutboxEvent(
       id: eventId,
       aggregateId: options.aggregateId,
       eventType: options.eventType,
+      availableAt: options.availableAt,
       payload: {
         event_id: eventId,
         event_type: options.eventType,
