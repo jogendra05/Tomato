@@ -94,6 +94,8 @@ The API listens on `PORT` and currently serves:
 - `POST /api/riders/:id/offers/:offerId/reject` — reject a pending offer and release capacity once
 - `POST /api/support/ask` — customer support for the caller's own order; admin may ask about any order
 - `GET /api/ops/delays` — admin delay assessments with `reason_code`, `from`, `to`, and pagination
+- `GET /openapi.json` — OpenAPI document for the implemented routes
+- `GET /docs` — HTML index of those routes with a link to `/openapi.json`
 
 Money is integer paise. `19900` means ₹199.00.
 
@@ -132,8 +134,10 @@ Error responses use this shape:
 
 ## Current limitations
 
-- OpenAPI `/docs` is not implemented yet.
+- `GET /docs` currently serves an HTML route index, not Swagger UI. The machine-readable contract is `GET /openapi.json`.
 - Support answers use scoped tools and deterministic fallback when `AI_ENABLED=false`. Gemini is used only when `AI_ENABLED=true`, `AI_PROVIDER=gemini`, and `AI_API_KEY` is set. Live Gemini calls were not verified in this workspace because no API key was configured.
+- After a worker crash, Kafka may take about 20–30 seconds to expire the previous consumer before dispatch and tracking resume. The worker stays alive and retries join.
+- `scripts/simulate-load.ts` drives a bounded public-HTTP workload. Defaults are 12 orders and 8 riders; raise `--orders` and `--riders` for larger runs.
 - SSE tracking uses `GET /api/orders/:id/track`. The stream starts with a `snapshot`, then `location`, `status`, and `eta` events, plus heartbeat comments. Reconnect always starts with a fresh snapshot.
 - Rider location is stored in Redis only. A ping older than 60 seconds is stale for later dispatch eligibility. Latitudes outside the Redis GEO range are rejected with `422`.
 - `POST /api/eval/actors` and M3 order/payment routes require a migrated database. Integration tests run when `TOMATO_TEST_DATABASE_URL` points at disposable Postgres.
