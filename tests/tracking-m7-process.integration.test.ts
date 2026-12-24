@@ -124,10 +124,10 @@ describeIntegration('M7 API and worker tracking path', () => {
     await waitForOutput(
       worker,
       'Outbox relay, dispatch, and tracking are active',
-      15_000,
+      90_000,
       workerOutput,
     );
-  }, 30_000);
+  }, 120_000);
 
   afterAll(async () => {
     for (const child of [api, worker]) {

@@ -61,8 +61,6 @@ describe('M1 foundation artifacts', () => {
       '/api/payments/webhook',
       '/api/support/ask',
       '/api/ops/delays',
-      '/docs',
-      '/openapi.json',
     ];
 
     for (const routePath of laterModulePaths) {
@@ -70,5 +68,16 @@ describe('M1 foundation artifacts', () => {
       expect(response.status).toBe(404);
       expect(response.body.error.code).toBe('NOT_FOUND');
     }
+  });
+
+  it('exposes OpenAPI JSON and docs from the foundation app', async () => {
+    const app = createApp();
+    const openapi = await request(app).get('/openapi.json');
+    expect(openapi.status).toBe(200);
+    expect(openapi.body.openapi).toBe('3.0.3');
+    expect(openapi.body.paths['/api/orders']).toBeDefined();
+    const docs = await request(app).get('/docs');
+    expect(docs.status).toBe(200);
+    expect(docs.text).toContain('/openapi.json');
   });
 });
