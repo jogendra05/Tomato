@@ -7,7 +7,7 @@ Modular monolith for the Tomato food-delivery backend. One codebase and one imag
 
 PostgreSQL is the durable source of truth and is provided by managed Prisma Postgres. Redis holds ephemeral rider location state. Kafka transports asynchronous events. This repository does not run a local PostgreSQL container in the VM Compose stack.
 
-M1 delivers the foundation: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. M2 adds JWT authentication and the evaluator actor hook. M3 adds menu reads, idempotent order creation, the order state machine, and the payment webhook. M4 adds rider location ingestion in Redis. A pre-M5 hardening pass bulk-creates evaluator actors, restricts JWTs to HS256 with expiry and UUID subjects, hides order status from unrelated actors, bounds Redis GEO latitudes and order totals, and maps dependency failures separately from unexpected errors. M5 starts the worker outbox relay: it bootstraps the domain Kafka topics, claims due unpublished rows, publishes them, and marks them published only after acknowledgement. M6 consumes `dispatch.requested`, offers nearby fresh riders, and exposes offer list/accept/reject routes. M7 adds authorized SSE tracking, computed ETA, and a Kafka tracking relay. AI support is a later module.
+M1 delivers the foundation: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. M2 adds JWT authentication and the evaluator actor hook. M3 adds menu reads, idempotent order creation, the order state machine, and the payment webhook. M4 adds rider location ingestion in Redis. A pre-M5 hardening pass bulk-creates evaluator actors, restricts JWTs to HS256 with expiry and UUID subjects, hides order status from unrelated actors, bounds Redis GEO latitudes and order totals, and maps dependency failures separately from unexpected errors. M5 starts the worker outbox relay: it bootstraps the domain Kafka topics, claims due unpublished rows, publishes them, and marks them published only after acknowledgement. M6 consumes `dispatch.requested`, offers nearby fresh riders, and exposes offer list/accept/reject routes. M7 adds authorized SSE tracking, computed ETA, and a Kafka tracking relay. M8 adds customer support answers grounded in order tools, delay classification, and an optional Gemini adapter with deterministic fallback.
 
 ## Prerequisites
 
@@ -92,6 +92,8 @@ The API listens on `PORT` and currently serves:
 - `GET /api/riders/:id/offers` — pending unexpired offers for the authenticated rider
 - `POST /api/riders/:id/offers/:offerId/accept` — accept a pending offer; success status `ASSIGNED`
 - `POST /api/riders/:id/offers/:offerId/reject` — reject a pending offer and release capacity once
+- `POST /api/support/ask` — customer support for the caller's own order; admin may ask about any order
+- `GET /api/ops/delays` — admin delay assessments with `reason_code`, `from`, `to`, and pagination
 
 Money is integer paise. `19900` means ₹199.00.
 
@@ -130,7 +132,8 @@ Error responses use this shape:
 
 ## Current limitations
 
-- OpenAPI `/docs` and AI support routes are not implemented yet.
+- OpenAPI `/docs` is not implemented yet.
+- Support answers use scoped tools and deterministic fallback when `AI_ENABLED=false`. Gemini is used only when `AI_ENABLED=true`, `AI_PROVIDER=gemini`, and `AI_API_KEY` is set. Live Gemini calls were not verified in this workspace because no API key was configured.
 - SSE tracking uses `GET /api/orders/:id/track`. The stream starts with a `snapshot`, then `location`, `status`, and `eta` events, plus heartbeat comments. Reconnect always starts with a fresh snapshot.
 - Rider location is stored in Redis only. A ping older than 60 seconds is stale for later dispatch eligibility. Latitudes outside the Redis GEO range are rejected with `422`.
 - `POST /api/eval/actors` and M3 order/payment routes require a migrated database. Integration tests run when `TOMATO_TEST_DATABASE_URL` points at disposable Postgres.
