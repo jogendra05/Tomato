@@ -7,6 +7,7 @@ import { registerShutdownHooks } from './shared/process/shutdown.js';
 import { startDispatchConsumer } from './workers/dispatch.worker.js';
 import { startOfferExpiryLoop } from './workers/offer-expiry.worker.js';
 import { startOutboxRelay, type OutboxRelayHandle } from './workers/outbox-relay.worker.js';
+import { startTrackingRelay } from './workers/tracking-relay.worker.js';
 
 async function main(): Promise<void> {
   const env = loadEnv();
@@ -29,6 +30,7 @@ async function main(): Promise<void> {
     relay?: OutboxRelayHandle;
     expiry?: { stop: () => Promise<void> };
     dispatchStop?: () => Promise<void>;
+    trackingStop?: () => Promise<void>;
   } = {};
 
   registerShutdownHooks({
@@ -43,6 +45,9 @@ async function main(): Promise<void> {
         }
         if (handles.dispatchStop) {
           await handles.dispatchStop();
+        }
+        if (handles.trackingStop) {
+          await handles.trackingStop();
         }
       },
       disconnectKafka,
@@ -59,17 +64,33 @@ async function main(): Promise<void> {
     logger.error({ err: error }, 'Worker Redis connect failed; dispatch will retry');
   }
 
-  while (!handles.dispatchStop) {
-    try {
-      const dispatch = await startDispatchConsumer({
-        prisma,
-        redis,
-        kafka: kafka.kafka,
-        env,
-      });
-      handles.dispatchStop = dispatch.stop;
-    } catch (error: unknown) {
-      logger.error({ err: error }, 'Dispatch consumer failed to start; retrying');
+  while (!handles.dispatchStop || !handles.trackingStop) {
+    if (!handles.dispatchStop) {
+      try {
+        const dispatch = await startDispatchConsumer({
+          prisma,
+          redis,
+          kafka: kafka.kafka,
+          env,
+        });
+        handles.dispatchStop = dispatch.stop;
+      } catch (error: unknown) {
+        logger.error({ err: error }, 'Dispatch consumer failed to start; retrying');
+      }
+    }
+    if (!handles.trackingStop) {
+      try {
+        const tracking = await startTrackingRelay({
+          prisma,
+          redis,
+          kafka: kafka.kafka,
+        });
+        handles.trackingStop = tracking.stop;
+      } catch (error: unknown) {
+        logger.error({ err: error }, 'Tracking consumer failed to start; retrying');
+      }
+    }
+    if (!handles.dispatchStop || !handles.trackingStop) {
       await new Promise((resolve) => {
         setTimeout(resolve, 1000);
       });
@@ -83,7 +104,7 @@ async function main(): Promise<void> {
     workerId: `worker-${process.pid}`,
   });
   handles.expiry = startOfferExpiryLoop({ prisma, redis, env });
-  logger.info('Outbox relay and dispatch are active');
+  logger.info('Outbox relay, dispatch, and tracking are active');
 }
 
 main().catch((error: unknown) => {

@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import type { PrismaClient } from '@prisma/client';
+import type { Redis } from 'ioredis';
 import type { Env } from '../../config/env.js';
 import { authenticate, requireRole } from '../../shared/auth/middleware.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
+import { attachOrderEta } from '../tracking/snapshot.service.js';
 import { createOrderSchema, updateOrderStatusSchema } from './order.schema.js';
 import { createOrder, getOrder, updateOrderStatus } from './order.service.js';
 import { z } from 'zod';
@@ -18,7 +20,11 @@ function readIdempotencyKey(headerValue: string | undefined): string {
   return key;
 }
 
-export function createOrderRouter(options: { env: Env; prisma: PrismaClient }): Router {
+export function createOrderRouter(options: {
+  env: Env;
+  prisma: PrismaClient;
+  redis?: Redis;
+}): Router {
   const router = Router();
   const auth = authenticate(options.env);
 
@@ -49,7 +55,10 @@ export function createOrderRouter(options: { env: Env; prisma: PrismaClient }): 
         throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is missing.');
       }
       const order = await getOrder(options.prisma, req.auth, orderIdSchema.parse(req.params.id));
-      res.status(200).json(order);
+      const tracked = options.redis
+        ? await attachOrderEta(options.prisma, options.redis, options.env, order)
+        : order;
+      res.status(200).json(tracked);
     }),
   );
 

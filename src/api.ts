@@ -4,6 +4,7 @@ import { loadEnv } from './config/env.js';
 import { HEALTH_CHECK_TIMEOUT_MS } from './config/constants.js';
 import { disconnectKafka, getKafkaAdapter } from './infrastructure/kafka/client.js';
 import { disconnectRedis, getRedisClient, pingRedis } from './infrastructure/redis/client.js';
+import { createTrackingHub } from './modules/tracking/hub.js';
 import { disconnectPrisma, getPrismaClient, pingPrisma } from './shared/database/prisma.js';
 import { EnvValidationError } from './config/env.js';
 import { createLogger, setLogger } from './shared/observability/logger.js';
@@ -25,11 +26,13 @@ async function main(): Promise<void> {
     clientId: env.KAFKA_CLIENT_ID,
     logLevel: env.LOG_LEVEL,
   });
+  const trackingHub = createTrackingHub({ redis, env });
 
   const app = createApp({
     env,
     prisma,
     redis,
+    trackingHub,
     checkers: {
       postgres: async () => {
         await pingPrisma(prisma, HEALTH_CHECK_TIMEOUT_MS);
@@ -47,7 +50,14 @@ async function main(): Promise<void> {
   registerShutdownHooks({
     processName: 'api',
     server,
-    hooks: [disconnectKafka, disconnectRedis, disconnectPrisma],
+    hooks: [
+      async () => {
+        await trackingHub.close();
+      },
+      disconnectKafka,
+      disconnectRedis,
+      disconnectPrisma,
+    ],
   });
 
   await new Promise<void>((resolve, reject) => {

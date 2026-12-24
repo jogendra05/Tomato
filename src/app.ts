@@ -10,6 +10,8 @@ import { createPaymentWebhookRouter } from './modules/payments/webhook.routes.js
 import { createRiderOfferRouter } from './modules/dispatch/offer.routes.js';
 import { createRiderLocationRouter } from './modules/riders/location.routes.js';
 import { createMenuRouter } from './modules/restaurants/menu.routes.js';
+import { createTrackingHub, type TrackingHub } from './modules/tracking/hub.js';
+import { createTrackingRouter } from './modules/tracking/track.routes.js';
 import { errorHandler, notFoundHandler } from './shared/errors/error-handler.js';
 import { createHealthRouter, type HealthCheckers } from './shared/http/health.js';
 import { captureRawBody } from './shared/http/raw-body.js';
@@ -21,6 +23,7 @@ export type CreateAppOptions = {
   env?: Env;
   prisma?: PrismaClient;
   redis?: Redis;
+  trackingHub?: TrackingHub;
 };
 
 export function createApp(options: CreateAppOptions = {}): Express {
@@ -47,7 +50,24 @@ export function createApp(options: CreateAppOptions = {}): Express {
   if (options.env && options.prisma) {
     app.use('/api/eval', createEvalActorsRouter({ env: options.env, prisma: options.prisma }));
     app.use('/api/restaurants', createMenuRouter(options.prisma));
-    app.use('/api/orders', createOrderRouter({ env: options.env, prisma: options.prisma }));
+    app.use(
+      '/api/orders',
+      createOrderRouter({ env: options.env, prisma: options.prisma, redis: options.redis }),
+    );
+    if (options.redis) {
+      const trackingHub =
+        options.trackingHub ?? createTrackingHub({ redis: options.redis, env: options.env });
+      app.locals.trackingHub = trackingHub;
+      app.use(
+        '/api/orders',
+        createTrackingRouter({
+          env: options.env,
+          prisma: options.prisma,
+          redis: options.redis,
+          hub: trackingHub,
+        }),
+      );
+    }
     app.use(
       '/api/payments',
       createPaymentWebhookRouter({ env: options.env, prisma: options.prisma }),
