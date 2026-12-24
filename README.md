@@ -7,7 +7,7 @@ Modular monolith for the Tomato food-delivery backend. One codebase and one imag
 
 PostgreSQL is the durable source of truth and is provided by managed Prisma Postgres. Redis holds ephemeral rider location state. Kafka transports asynchronous events. This repository does not run a local PostgreSQL container in the VM Compose stack.
 
-M1 delivers the foundation: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. M2 adds JWT authentication and the evaluator actor hook. M3 adds menu reads, idempotent order creation, the order state machine, and the payment webhook. M4 adds rider location ingestion in Redis. A pre-M5 hardening pass bulk-creates evaluator actors, restricts JWTs to HS256 with expiry and UUID subjects, hides order status from unrelated actors, bounds Redis GEO latitudes and order totals, and maps dependency failures separately from unexpected errors. M5 starts the worker outbox relay: it bootstraps the domain Kafka topics, claims due unpublished rows, publishes them, and marks them published only after acknowledgement. M6 consumes `dispatch.requested`, offers nearby fresh riders, and exposes offer list/accept/reject routes. Tracking and AI support are later modules.
+M1 delivers the foundation: project skeleton, configuration, shared HTTP primitives, Prisma schema and migration files, Redis/Kafka client adapters, health checks, and the Compose skeleton. M2 adds JWT authentication and the evaluator actor hook. M3 adds menu reads, idempotent order creation, the order state machine, and the payment webhook. M4 adds rider location ingestion in Redis. A pre-M5 hardening pass bulk-creates evaluator actors, restricts JWTs to HS256 with expiry and UUID subjects, hides order status from unrelated actors, bounds Redis GEO latitudes and order totals, and maps dependency failures separately from unexpected errors. M5 starts the worker outbox relay: it bootstraps the domain Kafka topics, claims due unpublished rows, publishes them, and marks them published only after acknowledgement. M6 consumes `dispatch.requested`, offers nearby fresh riders, and exposes offer list/accept/reject routes. M7 adds authorized SSE tracking, computed ETA, and a Kafka tracking relay. AI support is a later module.
 
 ## Prerequisites
 
@@ -84,7 +84,8 @@ The API listens on `PORT` and currently serves:
 - `POST /api/eval/actors` — evaluator actor hook; enabled only when `EVAL_ACTORS_ENABLED=true`. Disabled requests return `404 EVAL_HOOK_DISABLED`.
 - `GET /api/restaurants/:restaurantId/menu` — active menu items with integer paise prices
 - `POST /api/orders` — customer order create; requires `Idempotency-Key`; server prices from menu snapshots
-- `GET /api/orders/:id` — authorized order read
+- `GET /api/orders/:id` — authorized order read; `eta_minutes` and `estimated_delivery_at` are null unless an assigned rider has a fresh location
+- `GET /api/orders/:id/track` — authorized SSE stream; send the JWT in `Authorization`, never in the query string
 - `POST /api/orders/:id/status` — legal lifecycle transitions; unpaid accept returns `409 PAYMENT_REQUIRED`
 - `POST /api/payments/webhook` — HMAC-SHA256 over the exact raw body; duplicate event IDs return `409 WEBHOOK_REPLAYED`
 - `POST /api/riders/:id/location` — rider location ping; latitude must be within Redis GEO `[-85.05112878, 85.05112878]`; duplicate or lower `sequence` returns `409 STALE_LOCATION_UPDATE`
@@ -94,7 +95,7 @@ The API listens on `PORT` and currently serves:
 
 Money is integer paise. `19900` means ₹199.00.
 
-The worker validates configuration, logs startup, joins the dispatch consumer, then runs the outbox relay and offer-expiry loop until `SIGTERM` or `SIGINT`. Shutdown is idempotent: repeated signals do not double-disconnect Prisma, Redis, or Kafka. If Kafka is temporarily unreachable, the worker stays alive and retries consumer start before publishing outbox rows.
+The worker validates configuration, logs startup, joins the dispatch and tracking consumers, then runs the outbox relay and offer-expiry loop until `SIGTERM` or `SIGINT`. Shutdown is idempotent: repeated signals do not double-disconnect Prisma, Redis, or Kafka. If Kafka is temporarily unreachable, the worker stays alive and retries consumer start before publishing outbox rows.
 
 ## Docker Compose
 
@@ -129,9 +130,10 @@ Error responses use this shape:
 
 ## Current limitations
 
-- Dispatch, OpenAPI `/docs`, SSE, and AI support routes are not implemented yet.
+- OpenAPI `/docs` and AI support routes are not implemented yet.
+- SSE tracking uses `GET /api/orders/:id/track`. The stream starts with a `snapshot`, then `location`, `status`, and `eta` events, plus heartbeat comments. Reconnect always starts with a fresh snapshot.
 - Rider location is stored in Redis only. A ping older than 60 seconds is stale for later dispatch eligibility. Latitudes outside the Redis GEO range are rejected with `422`.
 - `POST /api/eval/actors` and M3 order/payment routes require a migrated database. Integration tests run when `TOMATO_TEST_DATABASE_URL` points at disposable Postgres.
-- M5 publishes outbox rows to `tomato.domain-events.v1`. M6 consumes `dispatch.requested`. Tracking consumers belong to M7. Integration tests that exercise Kafka use a host-reachable broker; application Compose still keeps Kafka on the private network.
+- M5 publishes outbox rows to `tomato.domain-events.v1`. M6 consumes `dispatch.requested`. M7 consumes order status events and fans them out to SSE through Redis Pub/Sub. Integration tests that exercise Kafka use a host-reachable broker; application Compose still keeps Kafka on the private network.
 - Payment success never queues dispatch. Restaurant `READY` writes exactly one `dispatch.requested` outbox row.
 - Application Compose still has no PostgreSQL service. The init migration was verified with `prisma migrate deploy` against a disposable local Postgres used only for testing. Do not use `prisma db push`.
