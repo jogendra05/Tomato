@@ -10,6 +10,8 @@ import { createPaymentWebhookRouter } from './modules/payments/webhook.routes.js
 import { createRiderOfferRouter } from './modules/dispatch/offer.routes.js';
 import { createRiderLocationRouter } from './modules/riders/location.routes.js';
 import { createMenuRouter } from './modules/restaurants/menu.routes.js';
+import { createOpsRouter, createSupportRouter } from './modules/support/support.routes.js';
+import type { SupportProvider } from './modules/support/provider.js';
 import { createTrackingHub, type TrackingHub } from './modules/tracking/hub.js';
 import { createTrackingRouter } from './modules/tracking/track.routes.js';
 import { errorHandler, notFoundHandler } from './shared/errors/error-handler.js';
@@ -24,6 +26,7 @@ export type CreateAppOptions = {
   prisma?: PrismaClient;
   redis?: Redis;
   trackingHub?: TrackingHub;
+  supportProvider?: SupportProvider;
 };
 
 export function createApp(options: CreateAppOptions = {}): Express {
@@ -88,7 +91,17 @@ export function createApp(options: CreateAppOptions = {}): Express {
           redis: options.redis,
         }),
       );
+      app.use(
+        '/api/support',
+        createSupportRouter({
+          env: options.env,
+          prisma: options.prisma,
+          redis: options.redis,
+          provider: options.supportProvider,
+        }),
+      );
     }
+    app.use('/api/ops', createOpsRouter({ env: options.env, prisma: options.prisma }));
   }
 
   app.use(notFoundHandler);
