@@ -179,6 +179,8 @@ Kafka is configured with `KAFKA_LOG_DIRS=/var/lib/kafka/data` so broker logs per
 
 The API and worker containers still need `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, and `WEBHOOK_SECRET` from `.env` or the host environment. Set all other options in `.env`. `docker compose ps` shows the worker as healthy once its background jobs run.
 
+When you roll back, roll back the API and the worker together. A new worker relies on the heartbeat of the API: next to an older API it would never judge a rider offline and never hand an order without a rider to an operator.
+
 ## Tests
 
 | Command                    | Runs                                    | Needs                            |
