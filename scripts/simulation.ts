@@ -126,6 +126,11 @@ export function findViolations(
     orders.delivered, `${tracking.saw_delivered} of ${orders.delivered} customers saw the delivery on their stream`);
   require(tracking.closed_by_server ===
     orders.delivered, `${tracking.closed_by_server} of ${orders.delivered} streams were closed after the delivery`);
+  require(orders.delivered === 0 || tracking.locations > 0, 'customers never saw a rider location');
+  const outages = Object.entries(report.errors)
+    .filter(([key]) => !/: HTTP 4\d\d/.test(key))
+    .reduce((total, [, count]) => total + count, 0);
+  require(outages === 0, `${outages} requests got a server error or no response`);
   require(tracking.locations_after_end ===
     0, `${tracking.locations_after_end} rider locations were sent after the delivery`);
   require(tracking.repeated_or_backward ===

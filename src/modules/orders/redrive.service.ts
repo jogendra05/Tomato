@@ -11,13 +11,18 @@ export type OrderRedriveResult =
   | 'NOTHING_TO_DO';
 
 /**
- * Starts an order again after operations looked at it: a new round of dispatch for a READY order
- * that nobody is working on, or a new acceptance deadline for a paid order the restaurant missed.
+ * Starts an order again after operations looked at it: a new round of dispatch for an EXHAUSTED
+ * or stranded order, or a new acceptance deadline for a paid order the restaurant missed.
  * Safe to repeat, because the first call changes the state the second one checks.
  */
 export async function redriveOrder(
   prisma: PrismaClient,
-  options: { orderId: string; acceptTimeoutSeconds: number; dryRun: boolean },
+  options: {
+    orderId: string;
+    acceptTimeoutSeconds: number;
+    strandedAfterSeconds: number;
+    dryRun: boolean;
+  },
 ): Promise<OrderRedriveResult> {
   const { orderId, dryRun } = options;
   return await prisma.$transaction(async (tx) => {
@@ -29,10 +34,17 @@ export async function redriveOrder(
             SELECT 1 FROM offers f
             WHERE f.order_id = o.id AND f.status IN ('PENDING', 'ACCEPTED')
           )
-          AND NOT EXISTS (
-            SELECT 1 FROM outbox_events e
-            WHERE e.aggregate_id = o.id AND e.event_type = 'dispatch.requested'
-              AND e.published_at IS NULL AND e.dead_lettered_at IS NULL
+          -- Anything else is still being dispatched, and a second event would use up its retries.
+          AND (
+            o.dispatch_status = 'EXHAUSTED'
+            OR (
+              o.updated_at < NOW() - (${options.strandedAfterSeconds} * INTERVAL '1 second')
+              AND NOT EXISTS (
+                SELECT 1 FROM outbox_events e
+                WHERE e.aggregate_id = o.id AND e.event_type = 'dispatch.requested'
+                  AND e.published_at IS NULL AND e.dead_lettered_at IS NULL
+              )
+            )
           ) THEN 'DISPATCH'
       END AS kind
       FROM orders o

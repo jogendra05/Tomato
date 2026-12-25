@@ -96,6 +96,23 @@ export async function restartRiderObservation(redis: Redis): Promise<void> {
   await redis.hdel(RIDER_OBSERVATION_KEY, 'since');
 }
 
+const API_SILENT_LUA = `
+local time = redis.call('TIME')
+local nowMs = (tonumber(time[1]) * 1000) + math.floor(tonumber(time[2]) / 1000)
+local api = redis.call('HGET', KEYS[1], 'api')
+if api and nowMs - tonumber(api) > tonumber(ARGV[1]) then
+  return 1
+end
+return 0
+`;
+
+/** True while every API that used to report is silent, so riders can neither ping nor answer. */
+export async function isApiSilent(redis: Redis): Promise<boolean> {
+  return (
+    Number(await redis.eval(API_SILENT_LUA, 1, RIDER_OBSERVATION_KEY, String(API_MAX_GAP_MS))) === 1
+  );
+}
+
 /** Records that an API process is accepting pings. Any one of several is enough. */
 export async function reportApiAlive(redis: Redis): Promise<void> {
   await redis.eval(API_ALIVE_LUA, 1, RIDER_OBSERVATION_KEY);

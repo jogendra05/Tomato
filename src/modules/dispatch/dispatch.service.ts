@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import type { Redis } from 'ioredis';
 import { DISPATCH_TRANSACTION_OPTIONS } from '../../config/constants.js';
+import { isApiSilent } from '../../infrastructure/redis/rider-presence.js';
 import type { Env } from '../../config/env.js';
 import { withTransactionRetry } from '../../shared/database/transaction-retry.js';
 import { getLogger } from '../../shared/observability/logger.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
 import { alertOperations, markForAttention } from '../orders/attention.js';
+import { notifyOrderChanged } from '../tracking/notify.js';
 import { etaConfigFromEnv } from '../tracking/snapshot.service.js';
 import { travelMinutes } from '../tracking/eta.js';
 import { dispatchRetryDelayMs } from './backoff.js';
@@ -15,8 +17,8 @@ import { findNearbyFreshRiders, type NearbyRider } from './candidates.js';
 export const DISPATCH_CONSUMER_NAME = 'tomato-dispatch';
 
 const CONTENTION_RETRY_MS = 1000;
-/** Such a retry is not counted, because no rider search took place. */
-const REDIS_OUTAGE_RETRY_MS = 10_000;
+/** Such a retry is not counted: without Redis or an API, no rider can be found. */
+const OUTAGE_RETRY_MS = 10_000;
 /**
  * Offers one rider can get for an order before an operator queues it again. Without a limit, a few
  * riders who ignore offers would keep an order circling for ever once their cooldown ends.
@@ -234,7 +236,7 @@ async function scheduleRetry(
  * so an order that keeps failing ends with an operator. A Redis outage does not count.
  */
 export async function deferDispatch(
-  options: DispatchInput & { countAttempt: boolean },
+  options: DispatchInput & { redis: Redis; countAttempt: boolean },
 ): Promise<void> {
   const gaveUp = await withTransactionRetry('dispatch.defer', () =>
     options.prisma.$transaction(async (tx) => {
@@ -254,10 +256,11 @@ export async function deferDispatch(
       return await scheduleRetry(tx, {
         ...options,
         order,
-        uncountedDelayMs: options.countAttempt ? undefined : REDIS_OUTAGE_RETRY_MS,
+        uncountedDelayMs: options.countAttempt ? undefined : OUTAGE_RETRY_MS,
       });
     }, DISPATCH_TRANSACTION_OPTIONS),
   );
+  notifyOrderChanged(options.redis, options.orderId);
   if (gaveUp) {
     alertOperations(options.orderId, 'DISPATCH_EXHAUSTED');
   }
@@ -288,6 +291,7 @@ export async function handleDispatchRequested(
   }
 
   let riders: NearbyRider[];
+  let apiSilent: boolean;
   try {
     riders = await findNearbyFreshRiders({
       redis: options.redis,
@@ -296,6 +300,7 @@ export async function handleDispatchRequested(
       radiusKm: env.DISPATCH_RADIUS_KM,
       offlineSeconds: env.RIDER_OFFLINE_SECONDS,
     });
+    apiSilent = await isApiSilent(options.redis);
   } catch (error: unknown) {
     getLogger().error({ err: error, order_id: orderId }, 'Dispatch Redis lookup failed; retrying');
     await deferDispatch({ ...options, countAttempt: false });
@@ -331,7 +336,11 @@ export async function handleDispatchRequested(
           ...options,
           order: locked,
           // Losing a race for the last slot says nothing about the next free rider.
-          uncountedDelayMs: hasFreeRider ? CONTENTION_RETRY_MS : undefined,
+          uncountedDelayMs: hasFreeRider
+            ? CONTENTION_RETRY_MS
+            : apiSilent
+              ? OUTAGE_RETRY_MS
+              : undefined,
         });
       }
 
@@ -352,6 +361,7 @@ export async function handleDispatchRequested(
       return false;
     }, DISPATCH_TRANSACTION_OPTIONS),
   );
+  notifyOrderChanged(options.redis, orderId);
   if (gaveUp) {
     alertOperations(orderId, 'DISPATCH_EXHAUSTED');
   }

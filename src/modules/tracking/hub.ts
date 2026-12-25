@@ -67,6 +67,8 @@ type Listener = {
   /** Newest status that arrived before the snapshot was sent. */
   early: StatusPubSub | null;
   location: Location | null;
+  /** Newest location that waits until the order's state was read again. */
+  held: RiderLocationPubSub | null;
   etaMinutes: number | null;
 };
 
@@ -102,6 +104,8 @@ export function createTrackingHub(options: {
   let waitingForSnapshot = 0;
 
   const toRefresh = new Set<string>();
+  /** Orders in the statement that runs now. */
+  let reading = new Set<string>();
   let refreshing = false;
   let refreshTimer: NodeJS.Timeout | undefined;
 
@@ -211,6 +215,11 @@ export function createTrackingHub(options: {
     if (!order || order.assignedRiderId !== location.rider_id) {
       return;
     }
+    // The order may just have ended or changed its rider, so nothing is shown until that is known.
+    if (toRefresh.has(order.id) || reading.has(order.id)) {
+      listener.held = location;
+      return;
+    }
     const known = listener.location;
     // Redis accepts only newer pings. A lower sequence with a later time is a rider who started
     // again after Redis lost its data.
@@ -242,6 +251,16 @@ export function createTrackingHub(options: {
       estimated_delivery_at: eta.estimatedDeliveryAt,
     });
     updateEta(listener, order, nowMs);
+  }
+
+  function showHeldLocations(orderId: string): void {
+    for (const listener of byOrder.get(orderId) ?? []) {
+      const { held } = listener;
+      listener.held = null;
+      if (held) {
+        applyLocation(listener, held);
+      }
+    }
   }
 
   async function showLastLocation(riderId: string): Promise<void> {
@@ -312,12 +331,11 @@ export function createTrackingHub(options: {
   async function runRefresh(failures: number): Promise<void> {
     refreshing = true;
     refreshTimer = undefined;
-    let batch: string[] = [];
     try {
       while (toRefresh.size > 0 && !closed) {
-        batch = [...toRefresh].slice(0, REFRESH_BATCH_SIZE);
-        batch.forEach((orderId) => toRefresh.delete(orderId));
-        const orders = await readTrackedOrders(options.prisma, batch);
+        reading = new Set([...toRefresh].slice(0, REFRESH_BATCH_SIZE));
+        reading.forEach((orderId) => toRefresh.delete(orderId));
+        const orders = await readTrackedOrders(options.prisma, [...reading]);
         for (const order of orders) {
           for (const listener of [...(byOrder.get(order.id) ?? [])]) {
             applyStatus(listener, {
@@ -330,21 +348,29 @@ export function createTrackingHub(options: {
             });
           }
         }
+        const done = reading;
+        reading = new Set();
+        done.forEach(showHeldLocations);
         failures = 0;
       }
     } catch (error: unknown) {
       if (!closed) {
         getLogger().error(
-          { err: error, orders: batch.length },
+          { err: error, orders: reading.size },
           'Tracking refresh failed; retrying',
         );
-        batch.filter((orderId) => byOrder.has(orderId)).forEach((id) => toRefresh.add(id));
+        reading.forEach((orderId) => {
+          if (byOrder.has(orderId)) {
+            toRefresh.add(orderId);
+          }
+        });
         refreshTimer = setTimeout(
           () => void runRefresh(failures + 1),
           Math.min(REFRESH_RETRY_MAX_MS, REFRESH_RETRY_BASE_MS * 2 ** failures),
         );
       }
     } finally {
+      reading = new Set();
       refreshing = false;
     }
   }
@@ -437,6 +463,7 @@ export function createTrackingHub(options: {
         order: null,
         early: null,
         location: null,
+        held: null,
         etaMinutes: null,
       };
       addTo(byOrder, stream.orderId, listener);

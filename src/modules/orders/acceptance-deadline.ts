@@ -1,6 +1,7 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { DISPATCH_TRANSACTION_OPTIONS } from '../../config/constants.js';
 import { withTransactionRetry } from '../../shared/database/transaction-retry.js';
+import { getLogger } from '../../shared/observability/logger.js';
 import { alertOperations, markForAttention } from './attention.js';
 import { insertOutboxEvent } from './outbox.js';
 
@@ -55,4 +56,58 @@ export async function expireAcceptance(prisma: PrismaClient, orderId: string): P
     alertOperations(orderId, 'RESTAURANT_TIMEOUT');
   }
   return expired;
+}
+
+const REPAIR_LIMIT = 100;
+
+/**
+ * Finds paid orders whose deadline check was lost, or that never got a deadline because they were
+ * paid before deadlines existed. The first go to operations, the others get the full time from now.
+ */
+export async function repairAcceptanceDeadlines(
+  prisma: PrismaClient,
+  timeoutSeconds: number,
+): Promise<{ expired: number; started: number }> {
+  const orders = await prisma.$queryRaw<Array<{ id: string; has_deadline: boolean }>>`
+    SELECT id, accept_deadline_at IS NOT NULL AS has_deadline FROM orders
+    WHERE status = 'PLACED' AND payment_status = 'SUCCEEDED' AND ops_attention_reason IS NULL
+      AND (accept_deadline_at IS NULL OR accept_deadline_at <= NOW())
+    ORDER BY created_at
+    LIMIT ${REPAIR_LIMIT}
+  `;
+  const result = { expired: 0, started: 0 };
+  for (const { id, has_deadline: hasDeadline } of orders) {
+    try {
+      if (hasDeadline) {
+        result.expired += Number(await expireAcceptance(prisma, id));
+      } else {
+        result.started += Number(await startMissingDeadline(prisma, id, timeoutSeconds));
+      }
+    } catch (error: unknown) {
+      getLogger().error({ err: error, order_id: id }, 'Acceptance deadline repair failed');
+    }
+  }
+  return result;
+}
+
+async function startMissingDeadline(
+  prisma: PrismaClient,
+  orderId: string,
+  timeoutSeconds: number,
+): Promise<boolean> {
+  return await withTransactionRetry('order.start_deadline', () =>
+    prisma.$transaction(async (tx) => {
+      const waiting = await tx.$queryRaw<unknown[]>`
+        SELECT 1 FROM orders
+        WHERE id = ${orderId}::uuid AND status = 'PLACED' AND accept_deadline_at IS NULL
+        FOR UPDATE
+      `;
+      if (waiting.length === 0) {
+        return false;
+      }
+      const acceptDeadlineAt = await startAcceptanceDeadline(tx, orderId, timeoutSeconds);
+      await tx.order.update({ where: { id: orderId }, data: { acceptDeadlineAt } });
+      return true;
+    }, DISPATCH_TRANSACTION_OPTIONS),
+  );
 }

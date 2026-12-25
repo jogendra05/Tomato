@@ -35,20 +35,27 @@ function olderThan(column: Prisma.Sql, hours: number): Prisma.Sql {
  * events, idempotency keys, offers and order events are business history and are never deleted.
  */
 function expiredRows(policy: RetentionPolicy): Record<keyof RetentionResult, Prisma.Sql> {
-  return {
-    // Published events of finished orders. Waiting and dead-lettered events always stay.
-    outbox_events: Prisma.sql`
+  // Published events of finished orders. Waiting and dead-lettered events always stay.
+  const expiredOutbox = Prisma.sql`
       FROM outbox_events t
       WHERE t.published_at IS NOT NULL AND ${olderThan(Prisma.sql`t.published_at`, policy.outboxHours)}
         AND t.dead_lettered_at IS NULL
         AND NOT EXISTS (
           SELECT 1 FROM orders o
           WHERE o.id = t.aggregate_id AND o.status NOT IN ('DELIVERED', 'CANCELLED')
-        )`,
+        )`;
+  return {
+    outbox_events: expiredOutbox,
+    // Its event must be gone, or go in the same cleanup, so that a dry run counts it too.
     consumer_inbox: Prisma.sql`
       FROM consumer_inbox t
       WHERE ${olderThan(Prisma.sql`t.processed_at`, policy.inboxHours)}
-        AND NOT EXISTS (SELECT 1 FROM outbox_events e WHERE e.id = t.event_id)`,
+        AND NOT EXISTS (
+          SELECT 1 FROM outbox_events e
+          WHERE e.id = t.event_id AND NOT EXISTS (
+            SELECT 1 ${expiredOutbox} AND t.id = e.id
+          )
+        )`,
     delay_assessments: Prisma.sql`
       FROM delay_assessments t
       WHERE ${olderThan(Prisma.sql`t.assessed_at`, policy.assessmentDays * 24)}`,

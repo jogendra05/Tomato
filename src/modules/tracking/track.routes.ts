@@ -9,7 +9,13 @@ import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
 import type { TrackingHub, TrackingSubscription } from './hub.js';
 import { buildTrackingSnapshot } from './snapshot.service.js';
-import { writeSseEvent, writeSseHeaders, writeSseHeartbeat, writeTrackingEvent } from './sse.js';
+import {
+  endSse,
+  writeSseEvent,
+  writeSseHeaders,
+  writeSseHeartbeat,
+  writeTrackingEvent,
+} from './sse.js';
 
 const orderIdSchema = z.string().uuid();
 /** Longest delay a Node.js timer accepts, about 24 days. */
@@ -65,7 +71,7 @@ export function createTrackingRouter(options: {
           orderId,
           actor,
           send: (event) => writeTrackingEvent(res, event),
-          end: () => res.end(),
+          end: () => endSse(res),
         });
         const { order, location, snapshot } = await buildTrackingSnapshot({
           prisma: options.prisma,
@@ -85,7 +91,7 @@ export function createTrackingRouter(options: {
           options.env.SSE_HEARTBEAT_SECONDS * 1000,
         );
         expiry = setTimeout(
-          () => res.end(),
+          () => endSse(res),
           Math.min(MAX_TIMER_MS, Math.max(0, req.authExpiresAtMs - Date.now())),
         );
         subscription.activate({ order, location, etaMinutes: snapshot.eta_minutes });

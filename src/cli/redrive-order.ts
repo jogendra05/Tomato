@@ -37,6 +37,7 @@ runCli('Order redrive', USAGE, async () => {
     return;
   }
   const env = loadEnv();
+  const strandedAfterSeconds = env.WORKER_IDLE_POLL_SECONDS * 2;
   const prisma = getPrismaClient({
     databaseUrl: env.DATABASE_URL,
     connectionLimit: 1,
@@ -46,7 +47,7 @@ runCli('Order redrive', USAGE, async () => {
     if (!args['order-id']) {
       const orders = await listOrdersNeedingAttention(prisma, {
         limit: args.limit,
-        strandedAfterSeconds: env.WORKER_IDLE_POLL_SECONDS * 2,
+        strandedAfterSeconds,
       });
       console.log(JSON.stringify({ orders }));
       return;
@@ -54,6 +55,7 @@ runCli('Order redrive', USAGE, async () => {
     const result = await redriveOrder(prisma, {
       orderId: args['order-id'],
       acceptTimeoutSeconds: env.RESTAURANT_ACCEPT_TIMEOUT_SECONDS,
+      strandedAfterSeconds,
       dryRun: args['dry-run'],
     });
     console.log(JSON.stringify({ dry_run: args['dry-run'], order_id: args['order-id'], result }));

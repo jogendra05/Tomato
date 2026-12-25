@@ -5,6 +5,7 @@ import { deleteExpiredRows, retentionPolicyFromEnv } from '../infrastructure/dat
 import { readOutboxBacklog } from '../infrastructure/outbox/backlog.js';
 import { cleanupRiderLocations } from '../infrastructure/redis/location-cleanup.js';
 import { reconcileRiderCapacity } from '../modules/dispatch/capacity.service.js';
+import { repairAcceptanceDeadlines } from '../modules/orders/acceptance-deadline.js';
 import { listOrdersNeedingAttention } from '../modules/orders/redrive.service.js';
 import { getLogger } from '../shared/observability/logger.js';
 
@@ -62,6 +63,13 @@ export function startMaintenance(options: { prisma: PrismaClient; redis: Redis; 
       const backlog = await readOutboxBacklog(options.prisma);
       if (backlog.deadLettered > 0 || backlog.oldestWaitingSeconds > BACKLOG_WARNING_SECONDS) {
         getLogger().error(backlog, 'Outbox has undelivered events; see outbox:redrive');
+      }
+      const repaired = await repairAcceptanceDeadlines(
+        options.prisma,
+        options.env.RESTAURANT_ACCEPT_TIMEOUT_SECONDS,
+      );
+      if (repaired.expired > 0 || repaired.started > 0) {
+        getLogger().warn(repaired, 'Repaired missing acceptance deadlines');
       }
       const waiting = await listOrdersNeedingAttention(options.prisma, {
         limit: MAX_REPORTED_ORDERS,

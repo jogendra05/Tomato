@@ -62,20 +62,22 @@ export function buildDeterministicAnswer(question: string, report: SupportReport
 }
 
 /**
- * Words a model may write itself. It is a list of what is allowed, because no list of forbidden
- * phrases can cover every way to invent a fact. Nothing here can state a status, place, time,
- * name, number or promise.
+ * All that a model may write itself. Whole sentences, because even harmless single words can be
+ * put together into a claim.
  */
-const COURTESY_WORDS = new Set(
-  `a about am and any apologies apologize appreciate are asking at below can check checked details
-  dear for frustrating happy hello help here hi how i inconvenience info information is know let
-  looked me message moment much of our out patience please question reaching sorry thank thanks that
-  the this to understand up update us very waiting we what you your`.split(/\s+/),
-);
+export const COURTESY_SENTENCES = [
+  'Hello.',
+  'Thank you for asking.',
+  'Thank you for your patience.',
+  'We are sorry about the wait.',
+  'We are sorry for the inconvenience.',
+  'Please ask if you have another question.',
+  'Thank you.',
+];
 
 /**
  * Builds the answer from a model's wording and the server's facts. Returns null when the model
- * wrote anything beyond courtesy, or left out the status, and then the fixed answer is used.
+ * wrote anything beyond those sentences, or left out the status, and then the fixed answer is used.
  */
 export function renderModelAnswer(modelText: string, report: SupportReport): string | null {
   const say = factSentences(report);
@@ -94,15 +96,19 @@ export function renderModelAnswer(modelText: string, report: SupportReport): str
       rendered.push(say[part]);
       continue;
     }
-    if (!/^[A-Za-z\s.,!'’-]*$/.test(part)) {
-      return null;
+    // Punctuation right after a placeholder follows a sentence that already has its own.
+    const sentences = part.replace(/^[\s.,!]+/, '').match(/[^.!]+[.!]?/g) ?? [];
+    for (const sentence of sentences) {
+      const words = sentence.replace(/[.!]$/, '').trim().toLowerCase();
+      if (words.length === 0) {
+        continue;
+      }
+      const allowed = COURTESY_SENTENCES.find((text) => text.toLowerCase() === `${words}.`);
+      if (!allowed) {
+        return null;
+      }
+      rendered.push(allowed);
     }
-    const words = part.toLowerCase().match(/[a-z]+/g) ?? [];
-    if (words.some((word) => !COURTESY_WORDS.has(word))) {
-      return null;
-    }
-    // Punctuation that belonged to a placeholder would follow a finished sentence.
-    rendered.push(index === 0 ? part.trim() : part.replace(/^[\s.,!]+/, '').trim());
   }
   return hasStatus ? join(rendered) : null;
 }
