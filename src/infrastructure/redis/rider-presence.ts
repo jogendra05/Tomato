@@ -4,30 +4,42 @@ import { RIDER_LAST_SEEN_KEY, RIDER_OBSERVATION_KEY } from './location-keys.js';
 /** A longer silence means pings may have been lost, so the observation starts again. */
 const OBSERVATION_MAX_GAP_MS = 10_000;
 
+/** The API reports every 2s. A longer silence means pings could not arrive. */
+const API_MAX_GAP_MS = 5000;
+
 const PRESENCE_LUA = `
 local time = redis.call('TIME')
 local nowMs = (tonumber(time[1]) * 1000) + math.floor(tonumber(time[2]) / 1000)
 local now = string.format('%.0f', nowMs)
 local since = redis.call('HGET', KEYS[2], 'since')
 local last = redis.call('HGET', KEYS[2], 'last')
+local api = redis.call('HGET', KEYS[2], 'api')
 
 if ARGV[1] == 'observe' then
-  if not since or not last or nowMs - tonumber(last) > tonumber(ARGV[2]) then
+  if not since or not last or nowMs - tonumber(last) > tonumber(ARGV[2])
+    or not api or nowMs - tonumber(api) > tonumber(ARGV[3]) then
     since = now
   end
   redis.call('HSET', KEYS[2], 'since', since, 'last', now)
 end
 
 local result = {now, since or now}
-for index = 3, #ARGV do
-  result[index] = redis.call('ZSCORE', KEYS[1], ARGV[index]) or ''
+for index = 4, #ARGV do
+  result[index - 1] = redis.call('ZSCORE', KEYS[1], ARGV[index]) or ''
 end
 return result
 `;
 
+const API_ALIVE_LUA = `
+local time = redis.call('TIME')
+local nowMs = (tonumber(time[1]) * 1000) + math.floor(tonumber(time[2]) / 1000)
+redis.call('HSET', KEYS[1], 'api', string.format('%.0f', nowMs))
+return 1
+`;
+
 export type RiderPresence = {
   nowMs: number;
-  /** Start of the period in which Redis was reachable and kept its data. */
+  /** Start of the period in which an API was up, and Redis was reachable and kept its data. */
   observedSinceMs: number;
   lastSeenMs: ReadonlyMap<string, number>;
 };
@@ -44,6 +56,7 @@ async function runPresenceScript(
     RIDER_OBSERVATION_KEY,
     mode,
     String(OBSERVATION_MAX_GAP_MS),
+    String(API_MAX_GAP_MS),
     ...riderIds,
   )) as unknown;
   if (!Array.isArray(raw) || raw.length !== riderIds.length + 2) {
@@ -83,9 +96,14 @@ export async function restartRiderObservation(redis: Redis): Promise<void> {
   await redis.hdel(RIDER_OBSERVATION_KEY, 'since');
 }
 
+/** Records that an API process is accepting pings. Any one of several is enough. */
+export async function reportApiAlive(redis: Redis): Promise<void> {
+  await redis.eval(API_ALIVE_LUA, 1, RIDER_OBSERVATION_KEY);
+}
+
 /**
- * A rider counts as offline only after a full window in which Redis could have received their
- * pings. After a Redis restart or outage, old or missing data proves nothing about the rider.
+ * A rider counts as offline only after a full window in which their pings could have arrived.
+ * After an API outage, a Redis restart or a Redis outage, silence proves nothing about the rider.
  */
 export function isRiderOffline(
   presence: RiderPresence,

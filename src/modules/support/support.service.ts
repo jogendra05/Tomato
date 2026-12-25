@@ -1,19 +1,20 @@
-import type { Prisma, PrismaClient } from '@prisma/client';
-import type { Redis } from 'ioredis';
-import type { Env } from '../../config/env.js';
+import { randomUUID } from 'node:crypto';
+import type { PrismaClient } from '@prisma/client';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
-import type { AuthPrincipal } from '../../shared/auth/types.js';
-import { answerInventsFacts, buildDeterministicAnswer } from './fallback.js';
-import { createSupportProvider, type SupportProvider } from './provider.js';
+import { getLogger } from '../../shared/observability/logger.js';
+import { buildDeterministicAnswer, renderModelAnswer } from './answer.js';
+import type { DelayClassification } from './delay.js';
+import { SupportProviderError, type SupportProvider } from './provider.js';
 import {
-  classifyOrderDelayTool,
   executeSupportTool,
-  getOrderSnapshotTool,
-  loadSupportOrder,
+  readSupportReport,
   type SupportFacts,
-  type SupportToolName,
+  type SupportToolOptions,
 } from './tools.js';
+
+/** The same finding about an order is stored once in this time, however often someone asks. */
+const REPEATED_ASSESSMENT_MINUTES = 10;
 
 export type SupportAskResponse = {
   order_id: string;
@@ -26,99 +27,111 @@ export type SupportAskResponse = {
   };
 };
 
-let activeSupportCalls = 0;
+let activeModelCalls = 0;
 
 export function resetSupportConcurrencyForTests(): void {
-  activeSupportCalls = 0;
+  activeModelCalls = 0;
 }
 
-export async function askSupport(options: {
-  prisma: PrismaClient;
-  redis: Redis;
-  env: Env;
-  actor: AuthPrincipal;
-  orderId: string;
-  question: string;
-  provider?: SupportProvider;
-}): Promise<SupportAskResponse> {
-  try {
-    await loadSupportOrder(options.prisma, options.actor, options.orderId);
-  } catch (error: unknown) {
-    rethrowMappedError(error, {
-      operation: 'support.authorize',
-      unavailableMessage: 'Support is temporarily unavailable.',
-    });
-  }
+async function storeAssessment(
+  prisma: PrismaClient,
+  orderId: string,
+  delay: DelayClassification,
+): Promise<void> {
+  await prisma.$executeRaw`
+    INSERT INTO delay_assessments (id, order_id, reason_code, evidence, confidence)
+    SELECT ${randomUUID()}::uuid, ${orderId}::uuid, ${delay.reason_code}::"DelayReasonCode",
+      ${JSON.stringify(delay.evidence)}::jsonb, ${delay.confidence}
+    WHERE NOT EXISTS (
+      SELECT 1 FROM delay_assessments
+      WHERE order_id = ${orderId}::uuid
+        AND reason_code = ${delay.reason_code}::"DelayReasonCode"
+        AND assessed_at > NOW() - (${REPEATED_ASSESSMENT_MINUTES} * INTERVAL '1 minute')
+    )
+  `;
+}
 
-  if (activeSupportCalls >= options.env.AI_MAX_CONCURRENCY) {
-    throw new AppError(429, 'SUPPORT_BUSY', 'Support is busy. Try again shortly.');
-  }
-
-  activeSupportCalls += 1;
+/** The model's text, or null if it failed for any reason. Never throws. */
+async function askModel(
+  provider: SupportProvider,
+  question: string,
+  tools: SupportToolOptions,
+): Promise<string | null> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, options.env.AI_TIMEOUT_MS);
-
+  const timeout = setTimeout(() => controller.abort(), tools.env.AI_TIMEOUT_MS);
+  const started = Date.now();
   try {
-    const toolOptions = {
-      prisma: options.prisma,
-      redis: options.redis,
-      env: options.env,
-      actor: options.actor,
-      orderId: options.orderId,
-    };
-    const facts = await getOrderSnapshotTool(toolOptions);
-    const delay = await classifyOrderDelayTool(toolOptions);
-    await options.prisma.delayAssessment.create({
-      data: {
-        orderId: options.orderId,
-        reasonCode: delay.reason_code,
-        evidence: delay.evidence as Prisma.InputJsonValue,
-        confidence: delay.confidence,
+    return await provider.complete({
+      question,
+      signal: controller.signal,
+      executeTool: async (name) => await executeSupportTool(name, tools),
+    });
+  } catch (error: unknown) {
+    getLogger().warn(
+      {
+        provider: provider.name,
+        model: tools.env.AI_MODEL,
+        failure: controller.signal.aborted
+          ? 'timeout'
+          : error instanceof SupportProviderError
+            ? error.kind
+            : 'unexpected',
+        // Other errors are named only, because their text could repeat the request.
+        detail:
+          error instanceof SupportProviderError
+            ? error.detail
+            : error instanceof Error
+              ? error.name
+              : 'unknown',
+        duration_ms: Date.now() - started,
       },
-    });
+      'Support model failed; using the fixed answer',
+    );
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
-    const fallback = buildDeterministicAnswer({
-      question: options.question,
-      facts,
-      delay,
-    });
-
-    const provider = createSupportProvider(options.env, options.provider);
-    let answer = fallback;
+export async function askSupport(
+  options: SupportToolOptions & { question: string; provider: SupportProvider | null },
+): Promise<SupportAskResponse> {
+  const { orderId, question, provider } = options;
+  try {
+    let report = await readSupportReport(options);
+    let modelText: string | null = null;
     if (provider) {
-      try {
-        const modelAnswer = await provider.complete({
-          question: options.question,
-          orderId: options.orderId,
-          signal: controller.signal,
-          executeTool: async (name: SupportToolName) => await executeSupportTool(name, toolOptions),
-        });
-        if (modelAnswer.trim().length > 0 && !answerInventsFacts(modelAnswer, facts)) {
-          answer = modelAnswer;
-        }
-      } catch {
-        answer = fallback;
+      if (activeModelCalls >= options.env.AI_MAX_CONCURRENCY) {
+        throw new AppError(429, 'SUPPORT_BUSY', 'Support is busy. Try again shortly.');
       }
+      activeModelCalls += 1;
+      try {
+        modelText = await askModel(provider, question, options);
+      } finally {
+        activeModelCalls = Math.max(0, activeModelCalls - 1);
+      }
+      // The order may have moved on while the model was thinking.
+      report = await readSupportReport(options);
     }
+    await storeAssessment(options.prisma, orderId, report.delay);
+
+    let answer = modelText === null ? null : renderModelAnswer(modelText, report);
+    if (modelText !== null && answer === null) {
+      getLogger().warn(
+        { provider: provider?.name, model: options.env.AI_MODEL },
+        'Support model stated facts itself; using the fixed answer',
+      );
+    }
+    answer ??= buildDeterministicAnswer(question, report);
 
     return {
-      order_id: options.orderId,
+      order_id: orderId,
       answer,
-      facts: {
-        status: facts.status,
-        payment_status: facts.payment_status,
-        assigned_rider_id: facts.assigned_rider_id,
-        rider_location: facts.rider_location,
-        last_seen_age_seconds: facts.last_seen_age_seconds,
-        location_fresh: facts.location_fresh,
-        eta_minutes: facts.eta_minutes,
-      },
+      facts: report.facts,
       delay: {
-        reason_code: delay.reason_code,
-        summary: delay.summary,
-        evidence: delay.evidence,
+        reason_code: report.delay.reason_code,
+        summary: report.delay.summary,
+        evidence: report.delay.evidence,
       },
     };
   } catch (error: unknown) {
@@ -126,9 +139,6 @@ export async function askSupport(options: {
       operation: 'support.ask',
       unavailableMessage: 'Support is temporarily unavailable.',
     });
-  } finally {
-    clearTimeout(timeout);
-    activeSupportCalls = Math.max(0, activeSupportCalls - 1);
   }
 }
 
@@ -160,7 +170,8 @@ export async function listDelayAssessments(options: {
           lte: options.to,
         },
       },
-      orderBy: { assessedAt: 'desc' },
+      // The ID decides between equal times, so no row moves from one page to another.
+      orderBy: [{ assessedAt: 'desc' }, { id: 'desc' }],
       skip: (options.page - 1) * options.pageSize,
       take: options.pageSize,
     });

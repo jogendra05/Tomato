@@ -4,10 +4,12 @@ import { loadEnv } from './config/env.js';
 import { HEALTH_CHECK_TIMEOUT_MS } from './config/constants.js';
 import { disconnectKafka, getKafkaAdapter } from './infrastructure/kafka/client.js';
 import { disconnectRedis, getRedisClient, pingRedis } from './infrastructure/redis/client.js';
+import { createApiHeartbeat } from './infrastructure/redis/api-heartbeat.js';
 import { createTrackingHub } from './modules/tracking/hub.js';
 import { disconnectPrisma, getPrismaClient, pingPrisma } from './shared/database/prisma.js';
 import { EnvValidationError } from './config/env.js';
 import { createLogger, setLogger } from './shared/observability/logger.js';
+import { describeStartError } from './shared/process/start-error.js';
 import { registerShutdownHooks } from './shared/process/shutdown.js';
 
 async function main(): Promise<void> {
@@ -26,7 +28,7 @@ async function main(): Promise<void> {
     clientId: env.KAFKA_CLIENT_ID,
     logLevel: env.LOG_LEVEL,
   });
-  const trackingHub = createTrackingHub({ redis, env });
+  const trackingHub = createTrackingHub({ prisma, redis, env });
 
   const app = createApp({
     env,
@@ -47,17 +49,16 @@ async function main(): Promise<void> {
   });
 
   const server = createServer(app);
+  const apiHeartbeat = createApiHeartbeat(redis);
   registerShutdownHooks({
     processName: 'api',
     server,
-    hooks: [
-      async () => {
-        await trackingHub.close();
-      },
-      disconnectKafka,
-      disconnectRedis,
-      disconnectPrisma,
-    ],
+    // Open streams never finish by themselves, so the server could not close.
+    beforeServerClose: async () => {
+      await apiHeartbeat.stop();
+      await trackingHub.close();
+    },
+    hooks: [disconnectKafka, disconnectRedis, disconnectPrisma],
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -68,6 +69,8 @@ async function main(): Promise<void> {
       resolve();
     });
   });
+  // Only once requests are accepted: from here on, a rider who stays silent really is silent.
+  apiHeartbeat.start();
 }
 
 main().catch((error: unknown) => {
@@ -75,6 +78,6 @@ main().catch((error: unknown) => {
     console.error(error.message);
     process.exit(1);
   }
-  console.error('API process failed to start');
+  console.error(`API process failed to start: ${describeStartError(error)}`);
   process.exit(1);
 });

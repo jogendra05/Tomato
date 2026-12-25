@@ -1,16 +1,22 @@
 import { Router } from 'express';
 import type { PrismaClient } from '@prisma/client';
+import type { Redis } from 'ioredis';
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
 import { authenticate, requireRole, requireSelf } from '../../shared/auth/middleware.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
+import { notifyOrderChanged } from '../tracking/notify.js';
 import { acceptRiderOffer, listRiderOffers, rejectRiderOffer } from './offer.service.js';
 
 const riderIdSchema = z.string().uuid();
 const offerIdSchema = z.string().uuid();
 
-export function createRiderOfferRouter(options: { env: Env; prisma: PrismaClient }): Router {
+export function createRiderOfferRouter(options: {
+  env: Env;
+  prisma: PrismaClient;
+  redis?: Redis;
+}): Router {
   const router = Router();
   const auth = authenticate(options.env);
 
@@ -41,6 +47,9 @@ export function createRiderOfferRouter(options: { env: Env; prisma: PrismaClient
       const riderId = riderIdSchema.parse(req.params.id);
       const offerId = offerIdSchema.parse(req.params.offerId);
       const result = await acceptRiderOffer(options.prisma, riderId, offerId);
+      if (options.redis) {
+        notifyOrderChanged(options.redis, result.order_id);
+      }
       res.status(200).json(result);
     }),
   );

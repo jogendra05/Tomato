@@ -15,7 +15,7 @@
     "start:worker": "node dist/worker.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",
-    "lint": "eslint src tests vitest.config.ts",
+    "lint": "eslint src tests scripts vitest.config.ts",
     "test": "npm run build && npm run test:unit:run && npm run test:integration:run",
     "test:unit": "npm run build && npm run test:unit:run",
     "test:integration": "npm run build && npm run test:integration:run",
@@ -29,7 +29,10 @@
     "prisma:generate": "prisma generate",
     "db:migrate": "prisma migrate deploy",
     "admin:create": "node dist/cli/create-admin.js",
-    "outbox:redrive": "node dist/cli/redrive-outbox.js"
+    "outbox:redrive": "node dist/cli/redrive-outbox.js",
+    "order:redrive": "node dist/cli/redrive-order.js",
+    "db:cleanup": "node dist/cli/cleanup-database.js",
+    "simulate": "tsx scripts/simulate-load.ts"
   },
   "prisma": {
     "schema": "prisma/schema.prisma"

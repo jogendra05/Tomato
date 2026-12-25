@@ -1,5 +1,9 @@
 import type { Response } from 'express';
+import { getLogger } from '../../shared/observability/logger.js';
 import type { TrackingSseEvent } from './events.js';
+
+/** A client that stops reading is dropped at this point. It gets a new snapshot when it returns. */
+const MAX_UNREAD_BYTES = 256 * 1024;
 
 export function writeSseHeaders(res: Response): void {
   res.status(200);
@@ -10,31 +14,32 @@ export function writeSseHeaders(res: Response): void {
   res.flushHeaders();
 }
 
+function write(res: Response, text: string): void {
+  if (res.writableEnded || res.destroyed) {
+    return;
+  }
+  if (res.writableLength > MAX_UNREAD_BYTES) {
+    getLogger().warn({ unread_bytes: res.writableLength }, 'Tracking client reads too slowly');
+    res.destroy();
+    return;
+  }
+  res.write(text);
+}
+
 export function writeSseEvent(
   res: Response,
   event: string,
   data: unknown,
   id?: string | number | null,
 ): void {
-  if (id !== undefined && id !== null) {
-    res.write(`id: ${id}\n`);
-  }
-  res.write(`event: ${event}\n`);
-  res.write(`data: ${JSON.stringify(data)}\n\n`);
+  const idLine = id !== undefined && id !== null ? `id: ${id}\n` : '';
+  write(res, `${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
 export function writeSseHeartbeat(res: Response): void {
-  res.write(': heartbeat\n\n');
+  write(res, ': heartbeat\n\n');
 }
 
 export function writeTrackingEvent(res: Response, event: TrackingSseEvent): void {
-  if (event.type === 'location') {
-    writeSseEvent(res, 'location', event, event.sequence);
-    return;
-  }
-  if (event.type === 'status') {
-    writeSseEvent(res, 'status', event, event.sequence);
-    return;
-  }
-  writeSseEvent(res, 'eta', event);
+  writeSseEvent(res, event.type, event, event.type === 'eta' ? undefined : event.sequence);
 }

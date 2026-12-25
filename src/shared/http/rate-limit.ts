@@ -6,7 +6,7 @@ const DEFAULT_MAX_TRACKED_CLIENTS = 10_000;
 type Window = { startedAt: number; count: number };
 
 /**
- * Fixed-window limit per client IP, held in process memory. The deployment runs one API replica,
+ * Fixed-window limit per client, held in process memory. The deployment runs one API replica,
  * so no shared store is needed. Memory is bounded by evicting the oldest window.
  */
 export function createRateLimiter(options: {
@@ -14,6 +14,8 @@ export function createRateLimiter(options: {
   windowMs: number;
   maxTrackedClients?: number;
   now?: () => number;
+  /** Default: the client IP. */
+  clientKey?: (req: Request) => string | undefined;
 }): RequestHandler {
   const now = options.now ?? Date.now;
   const maxTrackedClients = options.maxTrackedClients ?? DEFAULT_MAX_TRACKED_CLIENTS;
@@ -21,7 +23,7 @@ export function createRateLimiter(options: {
   const windows = new Map<string, Window>();
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    const key = req.ip ?? 'unknown';
+    const key = options.clientKey?.(req) ?? req.ip ?? 'unknown';
     const currentTime = now();
     let window = windows.get(key);
 

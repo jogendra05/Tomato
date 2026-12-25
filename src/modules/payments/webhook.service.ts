@@ -5,6 +5,7 @@ import { INTERACTIVE_TRANSACTION_OPTIONS } from '../../config/constants.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import { storableText } from '../../shared/validation/text.js';
+import { startAcceptanceDeadline } from '../orders/acceptance-deadline.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
 import { z } from 'zod';
 
@@ -138,6 +139,10 @@ export async function processPaymentWebhook(
           data: {
             paymentStatus: 'SUCCEEDED',
             refundRequired: order.status === 'CANCELLED' ? true : order.refundRequired,
+            acceptDeadlineAt:
+              order.status === 'PLACED'
+                ? await startAcceptanceDeadline(tx, order.id, env.RESTAURANT_ACCEPT_TIMEOUT_SECONDS)
+                : undefined,
           },
         });
         await tx.payment.update({

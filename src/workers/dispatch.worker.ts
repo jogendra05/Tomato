@@ -8,6 +8,11 @@ import {
   DISPATCH_CONSUMER_NAME,
   handleDispatchRequested,
 } from '../modules/dispatch/dispatch.service.js';
+import {
+  ACCEPTANCE_DEADLINE_EVENT,
+  expireAcceptance,
+} from '../modules/orders/acceptance-deadline.js';
+import { isDependencyUnavailable } from '../shared/errors/map-error.js';
 import { runWithEventContext } from '../shared/http/request-context.js';
 import { parseDomainEvent } from '../shared/kafka/domain-event.js';
 import { DOMAIN_EVENTS_TOPIC } from '../shared/kafka/topics.js';
@@ -30,6 +35,16 @@ export async function startDispatchConsumer(options: {
     concurrency: options.env.DISPATCH_CONCURRENCY,
     onMessage: async (value) => {
       const { envelope, orderId } = parseDomainEvent(value);
+      const trace = { correlationId: envelope.correlation_id, causationId: envelope.event_id };
+      if (envelope.event_type === ACCEPTANCE_DEADLINE_EVENT) {
+        const expired = await runWithEventContext(trace, () =>
+          expireAcceptance(options.prisma, orderId),
+        );
+        if (expired) {
+          options.onDispatched?.();
+        }
+        return;
+      }
       if (envelope.event_type !== 'dispatch.requested') {
         return;
       }
@@ -41,26 +56,24 @@ export async function startDispatchConsumer(options: {
         orderId,
         eventId: envelope.event_id,
       };
-      await runWithEventContext(
-        { correlationId: envelope.correlation_id, causationId: envelope.event_id },
-        async () => {
+      await runWithEventContext(trace, async () => {
+        try {
+          await handleDispatchRequested(request);
+        } catch (error: unknown) {
+          getLogger().error(
+            { err: error, order_id: orderId, event_id: envelope.event_id },
+            'Dispatch attempt failed; will retry later',
+          );
           try {
-            await handleDispatchRequested(request);
-          } catch (error: unknown) {
-            getLogger().error(
-              { err: error, order_id: orderId, event_id: envelope.event_id },
-              'Dispatch attempt failed; will retry later',
-            );
-            try {
-              // A durable retry frees the partition, so one bad order cannot hold up the others.
-              await deferDispatch({ ...request, countAttempt: true });
-            } catch (deferError: unknown) {
-              getLogger().error({ err: deferError, order_id: orderId }, 'Dispatch retry not saved');
-              throw error;
-            }
+            // A durable retry frees the partition, so one bad order cannot hold up the others.
+            // An outage says nothing about the order, so it does not use up a retry.
+            await deferDispatch({ ...request, countAttempt: !isDependencyUnavailable(error) });
+          } catch (deferError: unknown) {
+            getLogger().error({ err: deferError, order_id: orderId }, 'Dispatch retry not saved');
+            throw error;
           }
-        },
-      );
+        }
+      });
       options.onDispatched?.();
     },
   });

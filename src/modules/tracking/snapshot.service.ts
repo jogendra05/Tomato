@@ -6,8 +6,9 @@ import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import type { AuthPrincipal } from '../../shared/auth/types.js';
 import type { OrderDto } from '../orders/order.dto.js';
-import { computeEta, type EtaConfig } from './eta.js';
-import { readRiderLocation } from './location-read.js';
+import { computeEta, type EtaConfig, type EtaResult } from './eta.js';
+import { readRiderLocation, type RiderLocationSnapshot } from './location-read.js';
+import { isTrackingOver, readTrackedOrders, type TrackedOrder } from './order-state.js';
 
 export type TrackingSnapshot = {
   order_id: string;
@@ -21,19 +22,6 @@ export type TrackingSnapshot = {
   estimated_delivery_at: string | null;
 };
 
-export type AuthorizedTrackingOrder = {
-  id: string;
-  status: OrderStatus;
-  dispatchStatus: string;
-  assignedRiderId: string | null;
-  customerId: string;
-  restaurantId: string;
-  deliveryLat: number;
-  deliveryLng: number;
-  restaurantLat: number;
-  restaurantLng: number;
-};
-
 export function etaConfigFromEnv(env: Env): EtaConfig {
   return {
     avgSpeedKmph: env.ETA_AVG_SPEED_KMPH,
@@ -42,7 +30,7 @@ export function etaConfigFromEnv(env: Env): EtaConfig {
   };
 }
 
-function canTrackOrder(actor: AuthPrincipal, order: AuthorizedTrackingOrder): boolean {
+export function canTrackOrder(actor: AuthPrincipal, order: TrackedOrder): boolean {
   return (
     actor.role === 'ADMIN' ||
     (actor.role === 'CUSTOMER' && actor.userId === order.customerId) ||
@@ -51,38 +39,41 @@ function canTrackOrder(actor: AuthPrincipal, order: AuthorizedTrackingOrder): bo
   );
 }
 
+/** ETA of a tracked order from the last known location of its rider. */
+export function etaForOrder(
+  order: TrackedOrder,
+  location: { lat: number; lng: number; lastSeenMs: number } | null,
+  env: Env,
+  nowMs: number,
+): EtaResult {
+  return computeEta({
+    status: order.status,
+    assignedRiderId: order.assignedRiderId,
+    locationFresh:
+      location !== null &&
+      isRiderLocationFresh(location.lastSeenMs, nowMs, env.RIDER_OFFLINE_SECONDS),
+    rider: location,
+    restaurant: { lat: order.restaurantLat, lng: order.restaurantLng },
+    customer: { lat: order.deliveryLat, lng: order.deliveryLng },
+    config: etaConfigFromEnv(env),
+    now: new Date(nowMs),
+  });
+}
+
 export async function loadAuthorizedTrackingOrder(
   prisma: PrismaClient,
   actor: AuthPrincipal,
   orderId: string,
-): Promise<AuthorizedTrackingOrder> {
+): Promise<TrackedOrder> {
   try {
-    const order = await prisma.order.findUnique({
-      where: { id: orderId },
-      include: { restaurant: { select: { lat: true, lng: true } } },
-    });
+    const [order] = await readTrackedOrders(prisma, [orderId]);
     if (!order) {
       throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
     }
-
-    const authorized: AuthorizedTrackingOrder = {
-      id: order.id,
-      status: order.status,
-      dispatchStatus: order.dispatchStatus,
-      assignedRiderId: order.assignedRiderId,
-      customerId: order.customerId,
-      restaurantId: order.restaurantId,
-      deliveryLat: order.deliveryLat,
-      deliveryLng: order.deliveryLng,
-      restaurantLat: order.restaurant.lat,
-      restaurantLng: order.restaurant.lng,
-    };
-
-    if (!canTrackOrder(actor, authorized)) {
+    if (!canTrackOrder(actor, order)) {
       throw new AppError(403, 'FORBIDDEN', 'You are not allowed to perform this action.');
     }
-
-    return authorized;
+    return order;
   } catch (error: unknown) {
     rethrowMappedError(error, {
       operation: 'tracking.authorize',
@@ -91,62 +82,46 @@ export async function loadAuthorizedTrackingOrder(
   }
 }
 
+/** Checks access and reads the current state. A finished order never carries a rider location. */
 export async function buildTrackingSnapshot(options: {
   prisma: PrismaClient;
   redis: Redis;
   env: Env;
   actor: AuthPrincipal;
   orderId: string;
-  nowMs?: number;
-}): Promise<{ order: AuthorizedTrackingOrder; snapshot: TrackingSnapshot }> {
+}): Promise<{
+  order: TrackedOrder;
+  location: RiderLocationSnapshot | null;
+  snapshot: TrackingSnapshot;
+}> {
   const order = await loadAuthorizedTrackingOrder(options.prisma, options.actor, options.orderId);
-  const nowMs = options.nowMs ?? Date.now();
 
   try {
-    let riderLocation: TrackingSnapshot['rider_location'] = null;
-    let locationFresh = false;
-    let lastSeenAgeSeconds: number | null = null;
-    let riderCoords: { lat: number; lng: number } | null = null;
-
-    if (order.assignedRiderId) {
-      const location = await readRiderLocation(options.redis, order.assignedRiderId);
-      if (location) {
-        riderCoords = { lat: location.lat, lng: location.lng };
-        riderLocation = {
-          lat: location.lat,
-          lng: location.lng,
-          received_at: new Date(location.receivedAtMs).toISOString(),
-        };
-        lastSeenAgeSeconds = Math.max(0, Math.floor((nowMs - location.lastSeenMs) / 1000));
-        locationFresh = isRiderLocationFresh(
-          location.lastSeenMs,
-          nowMs,
-          options.env.RIDER_OFFLINE_SECONDS,
-        );
-      }
-    }
-
-    const eta = computeEta({
-      status: order.status,
-      assignedRiderId: order.assignedRiderId,
-      locationFresh,
-      rider: riderCoords,
-      restaurant: { lat: order.restaurantLat, lng: order.restaurantLng },
-      customer: { lat: order.deliveryLat, lng: order.deliveryLng },
-      config: etaConfigFromEnv(options.env),
-      now: new Date(nowMs),
-    });
+    const location =
+      order.assignedRiderId && !isTrackingOver(order.status)
+        ? await readRiderLocation(options.redis, order.assignedRiderId)
+        : null;
+    const nowMs = Date.now();
+    const eta = etaForOrder(order, location, options.env, nowMs);
 
     return {
       order,
+      location,
       snapshot: {
         order_id: order.id,
         status: order.status,
         dispatch_status: order.dispatchStatus,
         assigned_rider_id: order.assignedRiderId,
-        rider_location: riderLocation,
-        location_fresh: locationFresh,
-        last_seen_age_seconds: lastSeenAgeSeconds,
+        rider_location: location && {
+          lat: location.lat,
+          lng: location.lng,
+          received_at: new Date(location.receivedAtMs).toISOString(),
+        },
+        location_fresh:
+          location !== null &&
+          isRiderLocationFresh(location.lastSeenMs, nowMs, options.env.RIDER_OFFLINE_SECONDS),
+        last_seen_age_seconds:
+          location && Math.max(0, Math.floor((nowMs - location.lastSeenMs) / 1000)),
         eta_minutes: eta.etaMinutes,
         estimated_delivery_at: eta.estimatedDeliveryAt,
       },
@@ -165,45 +140,26 @@ export async function attachOrderEta(
   env: Env,
   order: OrderDto,
 ): Promise<OrderDto> {
+  const withoutEta = { ...order, eta_minutes: null, estimated_delivery_at: null };
+  if (!order.assigned_rider_id || isTrackingOver(order.status)) {
+    return withoutEta;
+  }
   try {
-    if (!order.assigned_rider_id) {
-      return { ...order, eta_minutes: null, estimated_delivery_at: null };
+    const [[tracked], location] = await Promise.all([
+      readTrackedOrders(prisma, [order.id]),
+      readRiderLocation(redis, order.assigned_rider_id),
+    ]);
+    // The assignment can change between the two reads, and then the location is someone else's.
+    if (!tracked || tracked.assignedRiderId !== order.assigned_rider_id) {
+      return withoutEta;
     }
-
-    const restaurant = await prisma.restaurant.findUnique({
-      where: { userId: order.restaurant_id },
-      select: { lat: true, lng: true },
-    });
-    const stored = await prisma.order.findUnique({
-      where: { id: order.id },
-      select: { deliveryLat: true, deliveryLng: true, status: true },
-    });
-    if (!restaurant || !stored) {
-      return { ...order, eta_minutes: null, estimated_delivery_at: null };
-    }
-
-    const location = await readRiderLocation(redis, order.assigned_rider_id);
-    const nowMs = Date.now();
-    const locationFresh =
-      location !== null &&
-      isRiderLocationFresh(location.lastSeenMs, nowMs, env.RIDER_OFFLINE_SECONDS);
-    const eta = computeEta({
-      status: stored.status,
-      assignedRiderId: order.assigned_rider_id,
-      locationFresh,
-      rider: location ? { lat: location.lat, lng: location.lng } : null,
-      restaurant: { lat: restaurant.lat, lng: restaurant.lng },
-      customer: { lat: stored.deliveryLat, lng: stored.deliveryLng },
-      config: etaConfigFromEnv(env),
-      now: new Date(nowMs),
-    });
-
+    const eta = etaForOrder(tracked, location, env, Date.now());
     return {
       ...order,
       eta_minutes: eta.etaMinutes,
       estimated_delivery_at: eta.estimatedDeliveryAt,
     };
   } catch {
-    return { ...order, eta_minutes: null, estimated_delivery_at: null };
+    return withoutEta;
   }
 }

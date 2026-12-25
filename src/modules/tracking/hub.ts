@@ -1,354 +1,491 @@
-import type { OrderStatus } from '@prisma/client';
+import type { OrderStatus, PrismaClient } from '@prisma/client';
 import type { Redis } from 'ioredis';
 import type { Env } from '../../config/env.js';
 import { TRACKING_EVENTS_CHANNEL } from '../../infrastructure/redis/location-keys.js';
 import { connectRedis } from '../../infrastructure/redis/client.js';
-import { readRiderLastSeenMs } from '../../infrastructure/redis/location-update.js';
+import type { AuthPrincipal } from '../../shared/auth/types.js';
+import { AppError } from '../../shared/errors/app-error.js';
 import { isRiderLocationFresh } from '../riders/freshness.js';
 import { getLogger } from '../../shared/observability/logger.js';
-import { computeEta, etaChangedMaterially } from './eta.js';
-import { parseRiderLocationPubSub, parseStatusPubSub, type TrackingSseEvent } from './events.js';
-import { etaConfigFromEnv, type AuthorizedTrackingOrder } from './snapshot.service.js';
+import { etaChangedMaterially } from './eta.js';
+import {
+  parseOrderChanged,
+  parseRiderLocationPubSub,
+  parseStatusPubSub,
+  type RiderLocationPubSub,
+  type StatusPubSub,
+  type TrackingSseEvent,
+} from './events.js';
+import { readRiderLocation } from './location-read.js';
+import { isTrackingOver, readTrackedOrders, type TrackedOrder } from './order-state.js';
+import { canTrackOrder, etaForOrder } from './snapshot.service.js';
 
 const FRESHNESS_SWEEP_MS = 1000;
+const SUBSCRIBER_PING_MS = 5000;
+/** Orders read from PostgreSQL in one statement when streams are brought up to date. */
+const REFRESH_BATCH_SIZE = 200;
+const REFRESH_RETRY_BASE_MS = 1000;
+const REFRESH_RETRY_MAX_MS = 10_000;
 
-export type TrackingListener = {
-  order: AuthorizedTrackingOrder;
-  lastEtaMinutes: number | null;
-  lastLocationSequence: number | null;
-  lastRiderLocation: {
-    lat: number;
-    lng: number;
-    receivedAtMs: number;
-    lastSeenMs: number;
-  } | null;
-  buffering: boolean;
-  buffer: TrackingSseEvent[];
+/** One open response. */
+export type TrackingStream = {
+  orderId: string;
+  actor: AuthPrincipal;
   send: (event: TrackingSseEvent) => void;
+  end: () => void;
+};
+
+type Location = {
+  lat: number;
+  lng: number;
+  sequence: number;
+  receivedAtMs: number;
+  lastSeenMs: number;
+};
+
+export type TrackingSubscription = {
+  /** Call once, right after the snapshot was sent. Sends what changed since it was read. */
+  activate: (state: {
+    order: TrackedOrder;
+    location: Location | null;
+    etaMinutes: number | null;
+  }) => void;
+  unsubscribe: () => void;
 };
 
 export type TrackingHub = {
   start: () => Promise<void>;
-  subscribe: (listener: TrackingListener) => () => void;
+  subscribe: (stream: TrackingStream) => TrackingSubscription;
   subscriberCount: (orderId?: string) => number;
   close: () => Promise<void>;
 };
 
-export function createTrackingHub(options: { redis: Redis; env: Env }): TrackingHub {
-  const listeners = new Map<string, Set<TrackingListener>>();
+type Listener = {
+  stream: TrackingStream;
+  /** Null until the snapshot was sent. */
+  order: TrackedOrder | null;
+  /** Newest status that arrived before the snapshot was sent. */
+  early: StatusPubSub | null;
+  location: Location | null;
+  etaMinutes: number | null;
+};
+
+function addTo<T>(index: Map<string, Set<T>>, key: string, value: T): void {
+  const entries = index.get(key) ?? new Set<T>();
+  entries.add(value);
+  index.set(key, entries);
+}
+
+function removeFrom<T>(index: Map<string, Set<T>>, key: string, value: T): void {
+  const entries = index.get(key);
+  entries?.delete(value);
+  if (entries?.size === 0) {
+    index.delete(key);
+  }
+}
+
+/**
+ * Fans order and location updates out to the open streams of this process. An order's state only
+ * moves forward, by `sequence`, so repeated and late messages are dropped. Access is checked again
+ * on every change, and a stream ends with its order.
+ */
+export function createTrackingHub(options: {
+  prisma: PrismaClient;
+  redis: Redis;
+  env: Env;
+}): TrackingHub {
+  const byOrder = new Map<string, Set<Listener>>();
+  /** Only streams that may see this rider now. */
+  const byRider = new Map<string, Set<Listener>>();
+  /** Locations that arrived while a snapshot was being read. At most one per rider. */
+  const earlyLocations = new Map<string, RiderLocationPubSub>();
+  let waitingForSnapshot = 0;
+
+  const toRefresh = new Set<string>();
+  let refreshing = false;
+  let refreshTimer: NodeJS.Timeout | undefined;
+
   let subscriber: Redis | undefined;
   let startPromise: Promise<void> | undefined;
-  let freshnessTimer: NodeJS.Timeout | undefined;
-  let freshnessSweep: Promise<void> | undefined;
+  let timers: NodeJS.Timeout[] = [];
   let closed = false;
 
-  function addListener(listener: TrackingListener): void {
-    const current = listeners.get(listener.order.id) ?? new Set<TrackingListener>();
-    current.add(listener);
-    listeners.set(listener.order.id, current);
-  }
-
-  function removeListener(listener: TrackingListener): void {
-    const current = listeners.get(listener.order.id);
-    if (!current) {
+  function remove(listener: Listener): void {
+    if (!byOrder.get(listener.stream.orderId)?.has(listener)) {
       return;
     }
-    current.delete(listener);
-    if (current.size === 0) {
-      listeners.delete(listener.order.id);
+    removeFrom(byOrder, listener.stream.orderId, listener);
+    if (listener.order) {
+      if (listener.order.assignedRiderId) {
+        removeFrom(byRider, listener.order.assignedRiderId, listener);
+      }
+    } else {
+      snapshotFinished();
     }
   }
 
-  function emit(listener: TrackingListener, event: TrackingSseEvent): void {
-    if (listener.buffering) {
-      listener.buffer.push(event);
-      return;
-    }
-    listener.send(event);
+  function end(listener: Listener): void {
+    remove(listener);
+    listener.stream.end();
   }
 
-  function emitEtaIfNeeded(
-    listener: TrackingListener,
-    nextMinutes: number | null,
-    estimatedDeliveryAt: string | null,
-  ): void {
-    if (!etaChangedMaterially(listener.lastEtaMinutes, nextMinutes)) {
+  function snapshotFinished(): void {
+    waitingForSnapshot -= 1;
+    if (waitingForSnapshot === 0) {
+      earlyLocations.clear();
+    }
+  }
+
+  function updateEta(listener: Listener, order: TrackedOrder, nowMs: number): void {
+    const eta = etaForOrder(order, listener.location, options.env, nowMs);
+    if (!etaChangedMaterially(listener.etaMinutes, eta.etaMinutes)) {
       return;
     }
-    listener.lastEtaMinutes = nextMinutes;
-    emit(listener, {
+    listener.etaMinutes = eta.etaMinutes;
+    listener.stream.send({
       type: 'eta',
-      order_id: listener.order.id,
-      eta_minutes: nextMinutes,
-      estimated_delivery_at: estimatedDeliveryAt,
+      order_id: order.id,
+      eta_minutes: eta.etaMinutes,
+      estimated_delivery_at: eta.estimatedDeliveryAt,
     });
   }
 
-  function recomputeListenerEta(listener: TrackingListener, nowMs: number): void {
-    const location = listener.lastRiderLocation;
-    const locationFresh =
-      location !== null &&
-      isRiderLocationFresh(location.lastSeenMs, nowMs, options.env.RIDER_OFFLINE_SECONDS);
-    const eta = computeEta({
-      status: listener.order.status,
-      assignedRiderId: listener.order.assignedRiderId,
-      locationFresh,
-      rider: location ? { lat: location.lat, lng: location.lng } : null,
-      restaurant: { lat: listener.order.restaurantLat, lng: listener.order.restaurantLng },
-      customer: { lat: listener.order.deliveryLat, lng: listener.order.deliveryLng },
-      config: etaConfigFromEnv(options.env),
-      now: new Date(nowMs),
-    });
-    emitEtaIfNeeded(listener, eta.etaMinutes, eta.estimatedDeliveryAt);
-  }
-
-  function handleLocation(payload: unknown): void {
-    const location = parseRiderLocationPubSub(payload);
-    if (!location) {
+  function applyStatus(listener: Listener, status: StatusPubSub): void {
+    const current = listener.order;
+    if (!current) {
+      if (!listener.early || status.sequence > listener.early.sequence) {
+        listener.early = status;
+      }
+      return;
+    }
+    if (status.sequence <= current.sequence) {
       return;
     }
 
+    const order: TrackedOrder = {
+      ...current,
+      status: status.status as OrderStatus,
+      dispatchStatus: status.dispatch_status,
+      assignedRiderId: status.assigned_rider_id,
+      sequence: status.sequence,
+    };
+    // A rider who lost the order must not learn who has it now, so this comes before sending. A
+    // cancelled order has no rider, and the former one may still be told that it is over.
+    if (order.status !== 'CANCELLED' && !canTrackOrder(listener.stream.actor, order)) {
+      end(listener);
+      return;
+    }
+
+    const riderChanged = order.assignedRiderId !== current.assignedRiderId;
+    if (riderChanged) {
+      if (current.assignedRiderId) {
+        removeFrom(byRider, current.assignedRiderId, listener);
+      }
+      if (order.assignedRiderId) {
+        addTo(byRider, order.assignedRiderId, listener);
+      }
+      listener.location = null;
+    }
+    listener.order = order;
+    listener.stream.send({
+      type: 'status',
+      order_id: order.id,
+      status: order.status,
+      dispatch_status: order.dispatchStatus,
+      assigned_rider_id: order.assignedRiderId,
+      sequence: order.sequence,
+    });
+    updateEta(listener, order, Date.now());
+    if (isTrackingOver(order.status)) {
+      end(listener);
+      return;
+    }
+    if (riderChanged && order.assignedRiderId) {
+      // Otherwise the client would see no position until the new rider's next ping.
+      void showLastLocation(order.assignedRiderId);
+    }
+  }
+
+  function applyLocation(listener: Listener, location: RiderLocationPubSub): void {
+    const { order } = listener;
+    if (!order || order.assignedRiderId !== location.rider_id) {
+      return;
+    }
+    const known = listener.location;
+    // Redis accepts only newer pings. A lower sequence with a later time is a rider who started
+    // again after Redis lost its data.
+    if (
+      known &&
+      location.sequence <= known.sequence &&
+      location.received_at_ms <= known.receivedAtMs
+    ) {
+      return;
+    }
+    listener.location = {
+      lat: location.lat,
+      lng: location.lng,
+      sequence: location.sequence,
+      receivedAtMs: location.received_at_ms,
+      lastSeenMs: location.received_at_ms,
+    };
     const nowMs = Date.now();
-    for (const orderListeners of listeners.values()) {
-      for (const listener of orderListeners) {
-        if (listener.order.assignedRiderId !== location.rider_id) {
-          continue;
-        }
-        if (
-          listener.lastLocationSequence !== null &&
-          location.sequence <= listener.lastLocationSequence
-        ) {
-          continue;
-        }
-
-        listener.lastLocationSequence = location.sequence;
-        listener.lastRiderLocation = {
-          lat: location.lat,
-          lng: location.lng,
-          receivedAtMs: location.received_at_ms,
-          lastSeenMs: location.received_at_ms,
-        };
-
-        const locationFresh = isRiderLocationFresh(
-          location.received_at_ms,
-          nowMs,
-          options.env.RIDER_OFFLINE_SECONDS,
-        );
-        const eta = computeEta({
-          status: listener.order.status,
-          assignedRiderId: listener.order.assignedRiderId,
-          locationFresh,
-          rider: { lat: location.lat, lng: location.lng },
-          restaurant: { lat: listener.order.restaurantLat, lng: listener.order.restaurantLng },
-          customer: { lat: listener.order.deliveryLat, lng: listener.order.deliveryLng },
-          config: etaConfigFromEnv(options.env),
-          now: new Date(nowMs),
-        });
-
-        emit(listener, {
-          type: 'location',
-          order_id: listener.order.id,
-          rider_id: location.rider_id,
-          lat: location.lat,
-          lng: location.lng,
-          sequence: location.sequence,
-          received_at: new Date(location.received_at_ms).toISOString(),
-          eta_minutes: eta.etaMinutes,
-          estimated_delivery_at: eta.estimatedDeliveryAt,
-        });
-        emitEtaIfNeeded(listener, eta.etaMinutes, eta.estimatedDeliveryAt);
-      }
-    }
+    const eta = etaForOrder(order, listener.location, options.env, nowMs);
+    listener.stream.send({
+      type: 'location',
+      order_id: order.id,
+      rider_id: location.rider_id,
+      lat: location.lat,
+      lng: location.lng,
+      sequence: location.sequence,
+      received_at: new Date(location.received_at_ms).toISOString(),
+      eta_minutes: eta.etaMinutes,
+      estimated_delivery_at: eta.estimatedDeliveryAt,
+    });
+    updateEta(listener, order, nowMs);
   }
 
-  function handleStatus(payload: unknown): void {
-    const status = parseStatusPubSub(payload);
-    if (!status) {
-      return;
-    }
-    const orderListeners = listeners.get(status.order_id);
-    if (!orderListeners) {
-      return;
-    }
-
-    for (const listener of orderListeners) {
-      listener.order = {
-        ...listener.order,
-        status: status.status as OrderStatus,
-        dispatchStatus: status.dispatch_status,
-        assignedRiderId: status.assigned_rider_id,
-      };
-      if (!status.assigned_rider_id) {
-        listener.lastRiderLocation = null;
-        listener.lastLocationSequence = null;
-      }
-      emit(listener, {
-        type: 'status',
-        order_id: status.order_id,
-        status: status.status,
-        dispatch_status: status.dispatch_status,
-        assigned_rider_id: status.assigned_rider_id,
-        sequence: status.sequence,
-      });
-      recomputeListenerEta(listener, Date.now());
-    }
-  }
-
-  async function sweepStaleLocations(): Promise<void> {
-    if (closed || listeners.size === 0) {
-      return;
-    }
-
-    const riderIds = new Set<string>();
-    for (const orderListeners of listeners.values()) {
-      for (const listener of orderListeners) {
-        if (listener.order.assignedRiderId && listener.lastEtaMinutes !== null) {
-          riderIds.add(listener.order.assignedRiderId);
-        }
-      }
-    }
-    if (riderIds.size === 0) {
-      return;
-    }
-
-    const lastSeenByRider = new Map<string, number | null>();
+  async function showLastLocation(riderId: string): Promise<void> {
     try {
-      await connectRedis(options.redis);
-      await Promise.all(
-        [...riderIds].map(async (riderId) => {
-          lastSeenByRider.set(riderId, await readRiderLastSeenMs(options.redis, riderId));
-        }),
-      );
-    } catch (error: unknown) {
-      getLogger().warn({ err: error }, 'Tracking freshness sweep could not read Redis last-seen');
-      return;
-    }
-
-    const nowMs = Date.now();
-    for (const orderListeners of listeners.values()) {
-      for (const listener of orderListeners) {
-        const riderId = listener.order.assignedRiderId;
-        if (!riderId || listener.lastEtaMinutes === null) {
-          continue;
-        }
-        const lastSeenMs = lastSeenByRider.get(riderId) ?? null;
-        if (listener.lastRiderLocation) {
-          listener.lastRiderLocation = {
-            ...listener.lastRiderLocation,
-            lastSeenMs: lastSeenMs ?? listener.lastRiderLocation.lastSeenMs,
-          };
-        }
-        if (
-          lastSeenMs === null ||
-          !isRiderLocationFresh(lastSeenMs, nowMs, options.env.RIDER_OFFLINE_SECONDS)
-        ) {
-          recomputeListenerEta(listener, nowMs);
-        }
-      }
-    }
-  }
-
-  function scheduleFreshnessSweep(): void {
-    if (freshnessTimer || closed) {
-      return;
-    }
-    freshnessTimer = setInterval(() => {
-      if (freshnessSweep) {
+      const last = await readRiderLocation(options.redis, riderId);
+      if (!last) {
         return;
       }
-      freshnessSweep = sweepStaleLocations().finally(() => {
-        freshnessSweep = undefined;
-      });
-    }, FRESHNESS_SWEEP_MS);
-    freshnessTimer.unref();
+      for (const listener of byRider.get(riderId) ?? []) {
+        applyLocation(listener, {
+          rider_id: riderId,
+          lat: last.lat,
+          lng: last.lng,
+          sequence: last.sequence,
+          received_at_ms: last.receivedAtMs,
+        });
+      }
+    } catch (error: unknown) {
+      getLogger().warn({ err: error }, 'Location of a new rider not read; the next ping shows it');
+    }
   }
 
-  async function start(): Promise<void> {
-    if (closed) {
-      throw new Error('Tracking hub is closed');
-    }
-    if (startPromise) {
-      await startPromise;
+  function handleMessage(message: string): void {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(message) as unknown;
+    } catch (error: unknown) {
+      getLogger().warn({ err: error }, 'Tracking subscriber ignored invalid JSON');
       return;
     }
 
-    startPromise = (async () => {
-      await connectRedis(options.redis);
-      subscriber = options.redis.duplicate();
-      subscriber.on('error', (error: unknown) => {
-        getLogger().error({ err: error }, 'Tracking Redis subscriber error');
-      });
-      if (subscriber.status !== 'ready') {
-        await subscriber.connect();
+    const location = parseRiderLocationPubSub(parsed);
+    if (location) {
+      if (waitingForSnapshot > 0) {
+        earlyLocations.set(location.rider_id, location);
       }
-      subscriber.on('message', (_channel: string, message: string) => {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(message) as unknown;
-        } catch (error: unknown) {
-          getLogger().warn({ err: error }, 'Tracking subscriber ignored invalid JSON');
-          return;
-        }
-        handleStatus(parsed);
-        handleLocation(parsed);
-      });
-      await subscriber.subscribe(TRACKING_EVENTS_CHANNEL);
-      scheduleFreshnessSweep();
-    })();
+      for (const listener of byRider.get(location.rider_id) ?? []) {
+        applyLocation(listener, location);
+      }
+      return;
+    }
+    const status = parseStatusPubSub(parsed);
+    if (status) {
+      // Copied, because a stream that ends leaves the set.
+      for (const listener of [...(byOrder.get(status.order_id) ?? [])]) {
+        applyStatus(listener, status);
+      }
+      return;
+    }
+    const changedOrderId = parseOrderChanged(parsed);
+    if (changedOrderId) {
+      refresh([changedOrderId]);
+    }
+  }
 
-    try {
-      await startPromise;
-    } catch (error: unknown) {
-      startPromise = undefined;
-      if (subscriber) {
-        subscriber.disconnect();
-        subscriber = undefined;
+  /** Reads these orders from PostgreSQL, if anyone watches them, and sends what changed. */
+  function refresh(orderIds: Iterable<string>): void {
+    for (const orderId of orderIds) {
+      if (byOrder.has(orderId)) {
+        toRefresh.add(orderId);
       }
+    }
+    if (!refreshing && !refreshTimer) {
+      void runRefresh(0);
+    }
+  }
+
+  async function runRefresh(failures: number): Promise<void> {
+    refreshing = true;
+    refreshTimer = undefined;
+    let batch: string[] = [];
+    try {
+      while (toRefresh.size > 0 && !closed) {
+        batch = [...toRefresh].slice(0, REFRESH_BATCH_SIZE);
+        batch.forEach((orderId) => toRefresh.delete(orderId));
+        const orders = await readTrackedOrders(options.prisma, batch);
+        for (const order of orders) {
+          for (const listener of [...(byOrder.get(order.id) ?? [])]) {
+            applyStatus(listener, {
+              type: 'status',
+              order_id: order.id,
+              status: order.status,
+              dispatch_status: order.dispatchStatus,
+              assigned_rider_id: order.assignedRiderId,
+              sequence: order.sequence,
+            });
+          }
+        }
+        failures = 0;
+      }
+    } catch (error: unknown) {
+      if (!closed) {
+        getLogger().error(
+          { err: error, orders: batch.length },
+          'Tracking refresh failed; retrying',
+        );
+        batch.filter((orderId) => byOrder.has(orderId)).forEach((id) => toRefresh.add(id));
+        refreshTimer = setTimeout(
+          () => void runRefresh(failures + 1),
+          Math.min(REFRESH_RETRY_MAX_MS, REFRESH_RETRY_BASE_MS * 2 ** failures),
+        );
+      }
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  /** Withdraws the ETA when the rider goes silent. Uses only what the pings already brought. */
+  function withdrawStaleEtas(): void {
+    const nowMs = Date.now();
+    for (const listeners of byRider.values()) {
+      for (const listener of listeners) {
+        if (
+          listener.order &&
+          listener.location &&
+          listener.etaMinutes !== null &&
+          !isRiderLocationFresh(
+            listener.location.lastSeenMs,
+            nowMs,
+            options.env.RIDER_OFFLINE_SECONDS,
+          )
+        ) {
+          updateEta(listener, listener.order, nowMs);
+        }
+      }
+    }
+  }
+
+  async function openSubscriber(): Promise<void> {
+    await connectRedis(options.redis);
+    const client = options.redis.duplicate({ autoResubscribe: false });
+    client.on('error', (error: unknown) => {
+      getLogger().error({ err: error }, 'Tracking Redis subscriber error');
+    });
+    client.on('message', (_channel: string, message: string) => handleMessage(message));
+    try {
+      await connectRedis(client);
+      await client.subscribe(TRACKING_EVENTS_CHANNEL);
+    } catch (error: unknown) {
+      client.disconnect();
       throw error;
     }
+    if (closed) {
+      client.disconnect();
+      return;
+    }
+    subscriber = client;
+    client.on('ready', () => {
+      client.subscribe(TRACKING_EVENTS_CHANNEL).then(
+        () => {
+          // Messages sent while disconnected are lost, so every open stream is brought up to date.
+          getLogger().info({ orders: byOrder.size }, 'Tracking resubscribed; refreshing streams');
+          refresh(byOrder.keys());
+        },
+        (error: unknown) => {
+          getLogger().error({ err: error }, 'Tracking subscription failed; reconnecting');
+          client.disconnect(true);
+        },
+      );
+    });
+
+    timers = [
+      setInterval(withdrawStaleEtas, FRESHNESS_SWEEP_MS),
+      setInterval(() => {
+        // Without this, a connection that died silently would look open and deliver nothing.
+        if (client.status === 'ready') {
+          client.ping().catch((error: unknown) => {
+            if (!closed && client.status === 'ready') {
+              getLogger().error({ err: error }, 'Tracking subscriber is stuck; reconnecting');
+              client.disconnect(true);
+            }
+          });
+        }
+      }, SUBSCRIBER_PING_MS),
+    ];
+    timers.forEach((timer) => timer.unref());
   }
 
   return {
-    start,
-    subscribe(listener: TrackingListener): () => void {
-      addListener(listener);
-      return () => {
-        removeListener(listener);
+    async start(): Promise<void> {
+      if (closed) {
+        throw new AppError(503, 'DEPENDENCY_UNAVAILABLE', 'Order tracking is shutting down.');
+      }
+      startPromise ??= openSubscriber().catch((error: unknown) => {
+        startPromise = undefined;
+        throw error;
+      });
+      await startPromise;
+    },
+    subscribe(stream: TrackingStream): TrackingSubscription {
+      const listener: Listener = {
+        stream,
+        order: null,
+        early: null,
+        location: null,
+        etaMinutes: null,
+      };
+      addTo(byOrder, stream.orderId, listener);
+      waitingForSnapshot += 1;
+      return {
+        activate: ({ order, location, etaMinutes }) => {
+          if (listener.order || !byOrder.get(stream.orderId)?.has(listener)) {
+            return;
+          }
+          listener.order = order;
+          listener.location = location;
+          listener.etaMinutes = etaMinutes;
+          if (order.assignedRiderId) {
+            addTo(byRider, order.assignedRiderId, listener);
+          }
+          const earlyLocation = order.assignedRiderId && earlyLocations.get(order.assignedRiderId);
+          snapshotFinished();
+          if (isTrackingOver(order.status)) {
+            end(listener);
+            return;
+          }
+          if (earlyLocation) {
+            applyLocation(listener, earlyLocation);
+          }
+          if (listener.early) {
+            applyStatus(listener, listener.early);
+          }
+        },
+        unsubscribe: () => remove(listener),
       };
     },
     subscriberCount(orderId?: string): number {
       if (orderId) {
-        return listeners.get(orderId)?.size ?? 0;
+        return byOrder.get(orderId)?.size ?? 0;
       }
-      let total = 0;
-      for (const orderListeners of listeners.values()) {
-        total += orderListeners.size;
-      }
-      return total;
+      return [...byOrder.values()].reduce((total, listeners) => total + listeners.size, 0);
     },
     async close(): Promise<void> {
       closed = true;
-      if (freshnessTimer) {
-        clearInterval(freshnessTimer);
-        freshnessTimer = undefined;
+      timers.forEach((timer) => clearInterval(timer));
+      clearTimeout(refreshTimer);
+      for (const listeners of [...byOrder.values()]) {
+        for (const listener of [...listeners]) {
+          end(listener);
+        }
       }
-      if (freshnessSweep) {
-        await freshnessSweep;
-      }
-      listeners.clear();
-      const current = subscriber;
+      await startPromise?.catch(() => undefined);
+      subscriber?.disconnect();
       subscriber = undefined;
-      startPromise = undefined;
-      if (!current) {
-        return;
-      }
-      try {
-        await current.unsubscribe(TRACKING_EVENTS_CHANNEL);
-        await current.quit();
-      } catch (error: unknown) {
-        getLogger().warn({ err: error }, 'Tracking Redis subscriber close failed');
-        current.disconnect();
-      }
     },
   };
 }

@@ -5,6 +5,7 @@ import type { Env } from '../../config/env.js';
 import { authenticate, requireRole } from '../../shared/auth/middleware.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
+import { notifyOrderChanged } from '../tracking/notify.js';
 import { attachOrderEta } from '../tracking/snapshot.service.js';
 import { createOrderSchema, updateOrderStatusSchema } from './order.schema.js';
 import { createOrder, getOrder, updateOrderStatus } from './order.service.js';
@@ -75,6 +76,9 @@ export function createOrderRouter(options: {
         orderIdSchema.parse(req.params.id),
         updateOrderStatusSchema.parse(req.body),
       );
+      if (options.redis) {
+        notifyOrderChanged(options.redis, order.id);
+      }
       res.status(200).json(order);
     }),
   );

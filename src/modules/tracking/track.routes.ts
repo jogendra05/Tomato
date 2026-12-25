@@ -7,12 +7,13 @@ import { authenticate } from '../../shared/auth/middleware.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
-import type { TrackingHub, TrackingListener } from './hub.js';
-import { readRiderLocation } from './location-read.js';
-import { buildTrackingSnapshot, loadAuthorizedTrackingOrder } from './snapshot.service.js';
+import type { TrackingHub, TrackingSubscription } from './hub.js';
+import { buildTrackingSnapshot } from './snapshot.service.js';
 import { writeSseEvent, writeSseHeaders, writeSseHeartbeat, writeTrackingEvent } from './sse.js';
 
 const orderIdSchema = z.string().uuid();
+/** Longest delay a Node.js timer accepts, about 24 days. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export function createTrackingRouter(options: {
   env: Env;
@@ -27,92 +28,67 @@ export function createTrackingRouter(options: {
     '/:id/track',
     auth,
     asyncHandler(async (req, res) => {
-      if (!req.auth) {
+      if (!req.auth || req.authExpiresAtMs === undefined) {
         throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is missing.');
       }
-
       const orderId = orderIdSchema.parse(req.params.id);
       const actor = req.auth;
-      const order = await loadAuthorizedTrackingOrder(options.prisma, actor, orderId);
 
-      try {
-        await options.hub.start();
-      } catch (error: unknown) {
-        rethrowMappedError(error, {
-          operation: 'tracking.subscribe',
-          unavailableMessage: 'Order tracking is temporarily unavailable.',
-        });
+      let subscription: TrackingSubscription | undefined;
+      let heartbeat: NodeJS.Timeout | undefined;
+      let expiry: NodeJS.Timeout | undefined;
+      let gone = req.socket.destroyed;
+      const cleanup = (): void => {
+        gone = true;
+        clearInterval(heartbeat);
+        clearTimeout(expiry);
+        subscription?.unsubscribe();
+      };
+      // Registered before anything waits, because a client can leave at any moment.
+      res.on('close', cleanup);
+      if (gone) {
+        return;
       }
 
-      const listener: TrackingListener = {
-        order,
-        lastEtaMinutes: null,
-        lastLocationSequence: null,
-        lastRiderLocation: null,
-        buffering: true,
-        buffer: [],
-        send: (event) => {
-          if (!res.writableEnded) {
-            writeTrackingEvent(res, event);
-          }
-        },
-      };
-
-      const unsubscribe = options.hub.subscribe(listener);
-      let heartbeat: NodeJS.Timeout | undefined;
-      let cleaned = false;
-
-      const cleanup = (): void => {
-        if (cleaned) {
+      try {
+        await options.hub.start().catch((error: unknown) =>
+          rethrowMappedError(error, {
+            operation: 'tracking.subscribe',
+            unavailableMessage: 'Order tracking is temporarily unavailable.',
+          }),
+        );
+        if (gone) {
           return;
         }
-        cleaned = true;
-        if (heartbeat) {
-          clearInterval(heartbeat);
-        }
-        unsubscribe();
-      };
-
-      req.on('close', cleanup);
-      res.on('close', cleanup);
-
-      try {
-        const { snapshot } = await buildTrackingSnapshot({
+        // Subscribed before the snapshot is read, so no change can fall between the two.
+        subscription = options.hub.subscribe({
+          orderId,
+          actor,
+          send: (event) => writeTrackingEvent(res, event),
+          end: () => res.end(),
+        });
+        const { order, location, snapshot } = await buildTrackingSnapshot({
           prisma: options.prisma,
           redis: options.redis,
           env: options.env,
           actor,
           orderId,
         });
-
-        listener.lastEtaMinutes = snapshot.eta_minutes;
-        if (order.assignedRiderId) {
-          const location = await readRiderLocation(options.redis, order.assignedRiderId);
-          if (location) {
-            listener.lastLocationSequence = location.sequence;
-            listener.lastRiderLocation = {
-              lat: location.lat,
-              lng: location.lng,
-              receivedAtMs: location.receivedAtMs,
-              lastSeenMs: location.lastSeenMs,
-            };
-          }
+        if (gone) {
+          return;
         }
 
         writeSseHeaders(res);
         writeSseEvent(res, 'snapshot', snapshot);
-
-        listener.buffering = false;
-        const buffered = listener.buffer.splice(0, listener.buffer.length);
-        for (const event of buffered) {
-          writeTrackingEvent(res, event);
-        }
-
-        heartbeat = setInterval(() => {
-          if (!res.writableEnded) {
-            writeSseHeartbeat(res);
-          }
-        }, options.env.SSE_HEARTBEAT_SECONDS * 1000);
+        heartbeat = setInterval(
+          () => writeSseHeartbeat(res),
+          options.env.SSE_HEARTBEAT_SECONDS * 1000,
+        );
+        expiry = setTimeout(
+          () => res.end(),
+          Math.min(MAX_TIMER_MS, Math.max(0, req.authExpiresAtMs - Date.now())),
+        );
+        subscription.activate({ order, location, etaMinutes: snapshot.eta_minutes });
       } catch (error: unknown) {
         cleanup();
         throw error;

@@ -226,6 +226,7 @@ export const openApiDocument: OpenApiDocument = {
         description:
           'PLACED → ACCEPTED (restaurant, payment required) → READY (restaurant, queues dispatch) → PICKED_UP → DELIVERED (assigned rider). ' +
           'CANCELLED: customer or ADMIN from PLACED; restaurant or ADMIN from ACCEPTED or READY. A reason is required except when a customer cancels. ' +
+          'A paid order must be accepted within the acceptance time, 5 minutes by default. ' +
           'Repeating the current status changes nothing.',
         security: bearer,
         parameters: [pathId('id', 'Order ID')],
@@ -233,7 +234,9 @@ export const openApiDocument: OpenApiDocument = {
         responses: {
           '200': { description: 'Updated order', content: json('Order') },
           ...errors([400, 401, 403, 404, 413, 415, 422, 503]),
-          ...errors([409], { 409: 'INVALID_ORDER_TRANSITION or PAYMENT_REQUIRED' }),
+          ...errors([409], {
+            409: 'INVALID_ORDER_TRANSITION, PAYMENT_REQUIRED or ACCEPTANCE_DEADLINE_PASSED',
+          }),
         },
       },
     },
@@ -242,7 +245,7 @@ export const openApiDocument: OpenApiDocument = {
         tags: ['Tracking'],
         summary: 'Track an order over server-sent events',
         description:
-          'Same access as reading the order. Sends one `snapshot`, then `location`, `status` and `eta` events, plus heartbeat comments. Send the JWT in the Authorization header, never in the URL.',
+          'Same access as reading the order. Sends one `snapshot`, then `location`, `status` and `eta` events, plus heartbeat comments. The stream ends when the order is delivered or cancelled, when the caller loses access, and when the token expires. Finished orders have no rider location. Send the JWT in the Authorization header, never in the URL.',
         security: bearer,
         parameters: [pathId('id', 'Order ID')],
         responses: {
@@ -339,7 +342,14 @@ export const openApiDocument: OpenApiDocument = {
         responses: {
           '200': { description: 'Grounded answer', content: json('SupportAnswer') },
           '429': {
-            description: 'SUPPORT_BUSY: too many answers in progress',
+            description:
+              'RATE_LIMITED: too many questions from this user. SUPPORT_BUSY: too many model answers in progress',
+            headers: {
+              'Retry-After': {
+                description: 'Seconds until the limit resets. Sent with RATE_LIMITED.',
+                schema: { type: 'integer' },
+              },
+            },
             content: json('Error'),
           },
           ...errors([400, 401, 403, 404, 413, 415, 422, 503]),
@@ -441,12 +451,13 @@ export const openApiDocument: OpenApiDocument = {
         dispatch_status: {
           type: 'string',
           enum: DISPATCH_STATUSES,
-          description: 'Returns to NOT_QUEUED when the order is cancelled.',
+          description:
+            'EXHAUSTED: every automatic search for a rider failed and an operator must act. Returns to NOT_QUEUED when the order is cancelled.',
         },
         refund_required: {
           type: 'boolean',
           description:
-            'True when a cancelled order was paid. It flags a manual refund; no refund is issued by this API.',
+            'True when a paid order was cancelled or not accepted in time. It flags a manual refund; no refund is issued by this API.',
         },
         assigned_rider_id: nullable(uuid),
         eta_minutes: nullable({

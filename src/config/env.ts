@@ -7,11 +7,15 @@ const booleanFromEnv = z
 
 const positiveInt = z.coerce.number().int().positive();
 const nonNegativeInt = z.coerce.number().int().nonnegative();
+const positiveIntList = z
+  .string()
+  .regex(/^\s*[1-9]\d*\s*(,\s*[1-9]\d*\s*)*$/, 'must be whole numbers separated by commas')
+  .transform((value) => value.split(',').map(Number));
 const positiveNumber = z.coerce.number().positive();
 
 const JWT_SECRET_MIN_BYTES = 32;
 const WEBHOOK_SECRET_MIN_BYTES = 16;
-// The last alternative is the default published in scripts/simulate-load.ts and the tests.
+// The last alternative is the value published in the tests.
 const PLACEHOLDER_SECRET_PATTERN =
   /^<.*>$|^(replace|change)[-_ ]?(with|me|this)|^test-(webhook|jwt)-secret/i;
 
@@ -60,15 +64,20 @@ export const envSchema = z
     EVAL_MAX_ACTORS_PER_REQUEST: positiveInt.default(500),
     EVAL_TOKEN_TTL_SECONDS: positiveInt.default(86400),
 
+    // How long a restaurant has to accept a paid order before operations take over.
+    RESTAURANT_ACCEPT_TIMEOUT_SECONDS: positiveInt.default(300),
+
     DISPATCH_RADIUS_KM: positiveNumber.default(5),
     OFFER_TTL_SECONDS: positiveInt.default(30),
     RIDER_OFFLINE_SECONDS: positiveInt.default(60),
-    DISPATCH_RETRY_BASE_SECONDS: positiveInt.default(5),
-    DISPATCH_RETRY_MAX_SECONDS: positiveInt.default(60),
+    // Waits before the automatic retries after a search that found no rider. After the last one the
+    // order goes to operations.
+    DISPATCH_RETRY_DELAYS_SECONDS: positiveIntList.default([5, 15, 30, 60, 120]),
     DISPATCH_RIDER_COOLDOWN_SECONDS: positiveInt.default(180),
-    DISPATCH_MAX_RAPID_ATTEMPTS: positiveInt.default(8),
     // Orders dispatched at once. Each holds one worker database connection while it reserves.
     DISPATCH_CONCURRENCY: positiveInt.default(2),
+    // Kafka partitions the tracking relay handles at once. Each uses one connection for one read.
+    TRACKING_CONCURRENCY: positiveInt.default(3),
     OFFER_EXPIRY_POLL_MS: positiveInt.default(1500),
     OUTBOX_POLL_MS: positiveInt.default(500),
     OUTBOX_BATCH_SIZE: positiveInt.default(25),
@@ -77,6 +86,11 @@ export const envSchema = z
     // Fallback database poll when no wake-up arrives.
     WORKER_IDLE_POLL_SECONDS: positiveInt.default(120),
     MAINTENANCE_INTERVAL_SECONDS: positiveInt.default(900),
+    CLEANUP_INTERVAL_SECONDS: positiveInt.default(3600),
+    // Published outbox events are kept this long. Consumer records are kept for KAFKA_RETENTION_MS
+    // longer, so that a repeated event is still recognised.
+    OUTBOX_RETENTION_HOURS: positiveInt.default(72),
+    DELAY_ASSESSMENT_RETENTION_DAYS: positiveInt.default(90),
     // How long a ping may rely on an earlier account check. 0 checks PostgreSQL on every ping. A
     // deactivated rider can keep sending pings for this long, but never receives offers.
     RIDER_STATUS_CACHE_SECONDS: nonNegativeInt.default(0),
@@ -97,6 +111,8 @@ export const envSchema = z
     DELAY_PAYMENT_WAIT_SECONDS: positiveInt.default(300),
     DELAY_DISPATCH_WAIT_SECONDS: positiveInt.default(180),
     DELAY_TRAVEL_TOLERANCE_MINUTES: nonNegativeInt.default(5),
+    // Support questions per user and minute.
+    SUPPORT_RATE_LIMIT_PER_MINUTE: positiveInt.default(30),
     SSE_HEARTBEAT_SECONDS: positiveInt.default(20),
     API_DB_CONNECTION_LIMIT: positiveInt.default(5),
     WORKER_DB_CONNECTION_LIMIT: positiveInt.default(3),

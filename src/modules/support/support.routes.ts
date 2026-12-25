@@ -2,11 +2,14 @@ import { Router } from 'express';
 import type { PrismaClient } from '@prisma/client';
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
+import { RATE_LIMIT_WINDOW_MS } from '../../config/constants.js';
 import type { Env } from '../../config/env.js';
 import { authenticate, requireRole } from '../../shared/auth/middleware.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
-import type { SupportProvider } from './provider.js';
+import { createRateLimiter } from '../../shared/http/rate-limit.js';
+import { getLogger } from '../../shared/observability/logger.js';
+import { createSupportProvider, type SupportProvider } from './provider.js';
 import { askSupport, listDelayAssessments } from './support.service.js';
 
 export const askSchema = z.object({
@@ -41,11 +44,23 @@ export function createSupportRouter(options: {
 }): Router {
   const router = Router();
   const auth = authenticate(options.env);
+  const provider = createSupportProvider(options.env, options.provider);
+  if (options.env.AI_ENABLED && !provider) {
+    getLogger().warn(
+      { provider: options.env.AI_PROVIDER },
+      'AI support needs a known AI_PROVIDER, AI_API_KEY and AI_MODEL; using fixed answers',
+    );
+  }
 
   router.post(
     '/ask',
     auth,
     requireRole('CUSTOMER', 'ADMIN'),
+    createRateLimiter({
+      limit: options.env.SUPPORT_RATE_LIMIT_PER_MINUTE,
+      windowMs: RATE_LIMIT_WINDOW_MS,
+      clientKey: (req) => req.auth?.userId,
+    }),
     asyncHandler(async (req, res) => {
       if (!req.auth) {
         throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is missing.');
@@ -58,7 +73,7 @@ export function createSupportRouter(options: {
         actor: req.auth,
         orderId: body.order_id,
         question: body.question,
-        provider: options.provider,
+        provider,
       });
       res.status(200).json(result);
     }),

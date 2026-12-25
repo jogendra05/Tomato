@@ -7,7 +7,9 @@ import { subscribeWorkerWake } from './infrastructure/outbox/wake.js';
 import { connectRedis, disconnectRedis, getRedisClient } from './infrastructure/redis/client.js';
 import { disconnectPrisma, getPrismaClient } from './shared/database/prisma.js';
 import { createLogger, setLogger } from './shared/observability/logger.js';
+import { describeStartError } from './shared/process/start-error.js';
 import { registerShutdownHooks } from './shared/process/shutdown.js';
+import { startWorkerHealthFile } from './shared/process/worker-health.js';
 import { startDispatchConsumer } from './workers/dispatch.worker.js';
 import { startMaintenance } from './workers/maintenance.worker.js';
 import { startOfferExpiryLoop, type OfferExpiryHandle } from './workers/offer-expiry.worker.js';
@@ -38,6 +40,7 @@ async function main(): Promise<void> {
     tracking?: { stop: () => Promise<void> };
     maintenance?: { stop: () => Promise<void> };
     wake?: { stop: () => Promise<void> };
+    health?: { stop: () => void };
   } = {};
   let stopping = false;
 
@@ -46,6 +49,7 @@ async function main(): Promise<void> {
     hooks: [
       async () => {
         stopping = true;
+        handles.health?.stop();
         await handles.wake?.stop();
         await handles.relay?.stop();
         await Promise.all([
@@ -117,7 +121,12 @@ async function main(): Promise<void> {
     }),
   );
   const startTracking = untilStarted('Tracking consumer', () =>
-    startTrackingRelay({ prisma, redis, kafka: kafka.kafka }),
+    startTrackingRelay({
+      prisma,
+      redis,
+      kafka: kafka.kafka,
+      concurrency: env.TRACKING_CONCURRENCY,
+    }),
   );
   // Each is registered as soon as it runs, so shutdown can stop it while the other still joins.
   await Promise.all([
@@ -139,6 +148,7 @@ async function main(): Promise<void> {
     // A PID alone repeats: every container's first process has the same one.
     workerId: `worker-${hostname()}-${process.pid}-${randomUUID()}`,
   });
+  handles.health = startWorkerHealthFile();
   logger.info('Outbox relay, dispatch, and tracking are active');
 }
 
@@ -147,6 +157,6 @@ main().catch((error: unknown) => {
     console.error(error.message);
     process.exit(1);
   }
-  console.error('Worker process failed to start');
+  console.error(`Worker process failed to start: ${describeStartError(error)}`);
   process.exit(1);
 });

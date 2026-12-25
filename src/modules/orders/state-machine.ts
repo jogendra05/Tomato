@@ -11,6 +11,8 @@ export type TransitionOrder = {
   customerId: string;
   restaurantId: string;
   assignedRiderId: string | null;
+  /** The restaurant's time to accept has passed, and the order is with operations. */
+  acceptanceExpired?: boolean;
 };
 
 export type TransitionDecision =
@@ -70,6 +72,14 @@ export function decideTransition(options: {
         statusCode: 409,
         code: 'PAYMENT_REQUIRED',
         message: 'The restaurant cannot accept an unpaid order.',
+      };
+    }
+    if (order.acceptanceExpired) {
+      return {
+        kind: 'reject',
+        statusCode: 409,
+        code: 'ACCEPTANCE_DEADLINE_PASSED',
+        message: 'The time to accept this order has passed.',
       };
     }
     return { kind: 'apply', nextStatus };

@@ -20,5 +20,7 @@ export function toAuthRole(role: UserRole): AuthRole {
 declare module 'express-serve-static-core' {
   interface Request {
     auth?: AuthPrincipal;
+    /** When the token of `auth` expires. A response that stays open must end by then. */
+    authExpiresAtMs?: number;
   }
 }

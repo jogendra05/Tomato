@@ -6,6 +6,7 @@ export type DelayThresholds = {
   dispatchWaitSeconds: number;
   riderOfflineSeconds: number;
   travelToleranceMinutes: number;
+  pickupBufferMinutes: number;
 };
 
 export type DelayClassificationInput = {
@@ -13,12 +14,20 @@ export type DelayClassificationInput = {
   paymentStatus: PaymentStatus;
   assignedRiderId: string | null;
   createdAt: Date;
+  /** When a paid order must have been accepted. Null for orders paid before deadlines existed. */
+  acceptDeadlineAt: Date | null;
   acceptedAt: Date | null;
   readyAt: Date | null;
+  /** When the current rider accepted the order. */
+  assignedAt: Date | null;
   pickedUpAt: Date | null;
   lastSeenAgeSeconds: number | null;
   locationFresh: boolean;
-  riderToRestaurantMinutes: number | null;
+  /** Rider to restaurant, as estimated when the order was offered to them. */
+  pickupTravelMinutes: number | null;
+  /** Restaurant to customer. */
+  tripMinutes: number;
+  /** Remaining time from the rider's current position. */
   etaMinutes: number | null;
   now?: Date;
   thresholds: DelayThresholds;
@@ -31,174 +40,176 @@ export type DelayClassification = {
   confidence: number;
 };
 
-function elapsedSeconds(from: Date, now: Date): number {
-  return Math.max(0, Math.floor((now.getTime() - from.getTime()) / 1000));
+function minutesSince(from: Date, now: Date): number {
+  return Math.max(0, (now.getTime() - from.getTime()) / 60_000);
 }
 
+function unknown(summary: string, evidence: string[]): DelayClassification {
+  return { reason_code: 'UNKNOWN', summary, evidence, confidence: 0.4 };
+}
+
+function notDelayed(summary: string, evidence: string[], confidence = 0.8): DelayClassification {
+  return { reason_code: 'NOT_DELAYED', summary, evidence, confidence };
+}
+
+function delayed(
+  reasonCode: DelayReasonCode,
+  summary: string,
+  evidence: string[],
+): DelayClassification {
+  return { reason_code: reasonCode, summary, evidence, confidence: 0.85 };
+}
+
+/**
+ * Finds the stage that is late, by comparing how long the current stage has taken with how long it
+ * should take. Travel stages use the travel time of this order, never a fixed duration.
+ */
 export function classifyOrderDelay(input: DelayClassificationInput): DelayClassification {
+  const { status, thresholds } = input;
   const now = input.now ?? new Date();
 
-  if (input.status === 'DELIVERED' || input.status === 'CANCELLED') {
-    return {
-      reason_code: 'NOT_DELAYED',
-      summary: 'The order is already in a terminal state.',
-      evidence: [`status=${input.status}`],
-      confidence: 1,
-    };
+  if (status === 'DELIVERED' || status === 'CANCELLED') {
+    return notDelayed(
+      status === 'DELIVERED' ? 'The order has been delivered.' : 'The order was cancelled.',
+      [`status=${status}`],
+      1,
+    );
   }
 
   if (input.paymentStatus !== 'SUCCEEDED') {
-    const waited = elapsedSeconds(input.createdAt, now);
-    if (waited >= input.thresholds.paymentWaitSeconds) {
-      return {
-        reason_code: 'PAYMENT_PENDING',
-        summary: 'Payment has not succeeded within the configured wait window.',
-        evidence: [`payment_status=${input.paymentStatus}`, `waited_seconds=${waited}`],
-        confidence: 0.9,
-      };
-    }
-    return {
-      reason_code: 'NOT_DELAYED',
-      summary: 'Payment is still within the configured wait window.',
-      evidence: [`payment_status=${input.paymentStatus}`, `waited_seconds=${waited}`],
-      confidence: 0.7,
-    };
+    const waited = Math.floor(minutesSince(input.createdAt, now) * 60);
+    const evidence = [`payment_status=${input.paymentStatus}`, `waited_seconds=${waited}`];
+    return waited >= thresholds.paymentWaitSeconds
+      ? delayed(
+          'PAYMENT_PENDING',
+          'Payment has not succeeded within the configured wait window.',
+          evidence,
+        )
+      : notDelayed('Payment is still within the configured wait window.', evidence);
   }
 
-  if (input.status === 'ACCEPTED') {
-    if (!input.acceptedAt) {
-      return {
-        reason_code: 'UNKNOWN',
-        summary: 'The order is accepted but the acceptance timestamp is missing.',
-        evidence: ['accepted_at=null'],
-        confidence: 0.4,
-      };
-    }
-    const waitedMinutes = elapsedSeconds(input.acceptedAt, now) / 60;
-    if (waitedMinutes > input.thresholds.prepMinutes) {
-      return {
-        reason_code: 'RESTAURANT_PREPARATION',
-        summary: 'The restaurant has not marked the order ready within the preparation window.',
-        evidence: [
-          `status=${input.status}`,
-          `prep_minutes=${input.thresholds.prepMinutes}`,
-          `elapsed_minutes=${Math.floor(waitedMinutes)}`,
-        ],
-        confidence: 0.85,
-      };
-    }
+  if (status === 'PLACED') {
+    return classifyAcceptance(input, now);
+  }
+  if (status === 'ACCEPTED') {
+    return classifyPreparation(input, now);
+  }
+  if (!input.assignedRiderId) {
+    return classifyAssignment(input, now);
   }
 
-  if (input.status === 'READY' && !input.assignedRiderId) {
-    if (!input.readyAt) {
-      return {
-        reason_code: 'UNKNOWN',
-        summary: 'The order is ready but the ready timestamp is missing.',
-        evidence: ['ready_at=null'],
-        confidence: 0.4,
-      };
-    }
-    const waited = elapsedSeconds(input.readyAt, now);
-    if (waited >= input.thresholds.dispatchWaitSeconds) {
-      return {
-        reason_code: 'RIDER_ASSIGNMENT',
-        summary:
-          'The paid ready order still has no assigned rider beyond the dispatch wait window.',
-        evidence: [`status=${input.status}`, `waited_seconds=${waited}`],
-        confidence: 0.85,
-      };
-    }
+  if (input.lastSeenAgeSeconds === null) {
+    return unknown('A rider is assigned but no location telemetry is available.', [
+      'last_seen_age_seconds=null',
+    ]);
   }
-
-  if (input.assignedRiderId) {
-    if (input.lastSeenAgeSeconds === null) {
-      return {
-        reason_code: 'UNKNOWN',
-        summary: 'A rider is assigned but no location telemetry is available.',
-        evidence: [`assigned_rider_id=${input.assignedRiderId}`, 'last_seen_age_seconds=null'],
-        confidence: 0.5,
-      };
-    }
-    if (!input.locationFresh || input.lastSeenAgeSeconds > input.thresholds.riderOfflineSeconds) {
-      return {
-        reason_code: 'RIDER_OFFLINE',
-        summary: 'The assigned rider location is older than the offline threshold.',
-        evidence: [
-          `assigned_rider_id=${input.assignedRiderId}`,
-          `last_seen_age_seconds=${input.lastSeenAgeSeconds}`,
-        ],
-        confidence: 0.9,
-      };
-    }
+  if (!input.locationFresh || input.lastSeenAgeSeconds > thresholds.riderOfflineSeconds) {
+    return delayed(
+      'RIDER_OFFLINE',
+      'The assigned rider location is older than the offline threshold.',
+      [`last_seen_age_seconds=${input.lastSeenAgeSeconds}`],
+    );
   }
+  return status === 'READY' ? classifyPickup(input, now) : classifyDelivery(input, now);
+}
 
-  if (input.status === 'READY' && input.assignedRiderId) {
-    if (!input.readyAt || input.riderToRestaurantMinutes === null) {
-      return {
-        reason_code: 'UNKNOWN',
-        summary:
-          'Pickup timing cannot be classified without ready time and rider travel telemetry.',
-        evidence: [
-          `ready_at=${input.readyAt ? input.readyAt.toISOString() : 'null'}`,
-          `rider_to_restaurant_minutes=${input.riderToRestaurantMinutes}`,
-        ],
-        confidence: 0.45,
-      };
-    }
-    const elapsedMinutes = elapsedSeconds(input.readyAt, now) / 60;
-    if (elapsedMinutes > input.riderToRestaurantMinutes + input.thresholds.travelToleranceMinutes) {
-      return {
-        reason_code: 'RIDER_TO_RESTAURANT',
-        summary:
-          'The assigned rider has not picked up the order within the expected travel window.',
-        evidence: [
-          `elapsed_minutes=${Math.floor(elapsedMinutes)}`,
-          `rider_to_restaurant_minutes=${input.riderToRestaurantMinutes}`,
-        ],
-        confidence: 0.8,
-      };
-    }
+function classifyAcceptance(input: DelayClassificationInput, now: Date): DelayClassification {
+  if (!input.acceptDeadlineAt) {
+    return unknown('The order is paid but has no acceptance deadline to compare with.', [
+      'accept_deadline_at=null',
+    ]);
   }
+  const evidence = [
+    'waiting_for=restaurant_acceptance',
+    `accept_deadline_at=${input.acceptDeadlineAt.toISOString()}`,
+  ];
+  // Restaurant delays share one code. The evidence tells acceptance and preparation apart.
+  return now >= input.acceptDeadlineAt
+    ? delayed(
+        'RESTAURANT_PREPARATION',
+        'The restaurant has not accepted the order in time.',
+        evidence,
+      )
+    : notDelayed('The restaurant still has time to accept the order.', evidence);
+}
 
-  if (input.status === 'PICKED_UP') {
-    if (!input.pickedUpAt || input.etaMinutes === null) {
-      return {
-        reason_code: 'UNKNOWN',
-        summary: 'Delivery timing cannot be classified without pickup time and a current ETA.',
-        evidence: [
-          `picked_up_at=${input.pickedUpAt ? input.pickedUpAt.toISOString() : 'null'}`,
-          `eta_minutes=${input.etaMinutes}`,
-        ],
-        confidence: 0.45,
-      };
-    }
-    const elapsedMinutes = elapsedSeconds(input.pickedUpAt, now) / 60;
-    if (elapsedMinutes > input.etaMinutes + input.thresholds.travelToleranceMinutes) {
-      return {
-        reason_code: 'DELIVERY_TRAVEL',
-        summary: 'Delivery is later than the current ETA plus the configured tolerance.',
-        evidence: [
-          `elapsed_minutes=${Math.floor(elapsedMinutes)}`,
-          `eta_minutes=${input.etaMinutes}`,
-        ],
-        confidence: 0.8,
-      };
-    }
+function classifyPreparation(input: DelayClassificationInput, now: Date): DelayClassification {
+  if (!input.acceptedAt) {
+    return unknown('The order is accepted but the acceptance timestamp is missing.', [
+      'accepted_at=null',
+    ]);
   }
+  const elapsed = minutesSince(input.acceptedAt, now);
+  const evidence = [
+    'waiting_for=restaurant_preparation',
+    `prep_minutes=${input.thresholds.prepMinutes}`,
+    `elapsed_minutes=${Math.floor(elapsed)}`,
+  ];
+  return elapsed > input.thresholds.prepMinutes
+    ? delayed(
+        'RESTAURANT_PREPARATION',
+        'The restaurant has not marked the order ready within the preparation window.',
+        evidence,
+      )
+    : notDelayed('The restaurant is preparing the order within the expected time.', evidence);
+}
 
-  if (input.status === 'PLACED' && !input.createdAt) {
-    return {
-      reason_code: 'UNKNOWN',
-      summary: 'The order is missing timestamps needed for classification.',
-      evidence: ['created_at=null'],
-      confidence: 0.3,
-    };
+function classifyAssignment(input: DelayClassificationInput, now: Date): DelayClassification {
+  if (!input.readyAt) {
+    return unknown('The order is ready but the ready timestamp is missing.', ['ready_at=null']);
   }
+  const waited = Math.floor(minutesSince(input.readyAt, now) * 60);
+  const evidence = [`status=${input.status}`, `waited_seconds=${waited}`];
+  return waited >= input.thresholds.dispatchWaitSeconds
+    ? delayed(
+        'RIDER_ASSIGNMENT',
+        'The paid ready order still has no assigned rider beyond the dispatch wait window.',
+        evidence,
+      )
+    : notDelayed('The search for a rider is within the expected time.', evidence);
+}
 
-  return {
-    reason_code: 'NOT_DELAYED',
-    summary: 'The current estimate is within the expected delivery window.',
-    evidence: [`status=${input.status}`],
-    confidence: 0.75,
-  };
+function classifyPickup(input: DelayClassificationInput, now: Date): DelayClassification {
+  if (!input.assignedAt || input.pickupTravelMinutes === null) {
+    return unknown('Pickup timing cannot be classified without assignment time and travel time.', [
+      `assigned_at=${input.assignedAt?.toISOString() ?? 'null'}`,
+      `pickup_travel_minutes=${input.pickupTravelMinutes}`,
+    ]);
+  }
+  const elapsed = minutesSince(input.assignedAt, now);
+  const expected = input.pickupTravelMinutes + input.thresholds.pickupBufferMinutes;
+  const evidence = [
+    `minutes_since_assignment=${Math.floor(elapsed)}`,
+    `expected_pickup_minutes=${Math.ceil(expected)}`,
+  ];
+  return elapsed > expected + input.thresholds.travelToleranceMinutes
+    ? delayed(
+        'RIDER_TO_RESTAURANT',
+        'The assigned rider has not picked up the order within the expected travel window.',
+        evidence,
+      )
+    : notDelayed('The rider is expected at the restaurant within the planned time.', evidence);
+}
+
+function classifyDelivery(input: DelayClassificationInput, now: Date): DelayClassification {
+  if (!input.pickedUpAt || input.etaMinutes === null) {
+    return unknown('Delivery timing cannot be classified without pickup time and a current ETA.', [
+      `picked_up_at=${input.pickedUpAt?.toISOString() ?? 'null'}`,
+      `eta_minutes=${input.etaMinutes}`,
+    ]);
+  }
+  const elapsed = minutesSince(input.pickedUpAt, now);
+  const evidence = [
+    `minutes_since_pickup=${Math.floor(elapsed)}`,
+    `eta_minutes=${input.etaMinutes}`,
+    `expected_trip_minutes=${Math.ceil(input.tripMinutes)}`,
+  ];
+  // Where the rider will be on arrival, not only how long they have been under way.
+  return elapsed + input.etaMinutes > input.tripMinutes + input.thresholds.travelToleranceMinutes
+    ? delayed(
+        'DELIVERY_TRAVEL',
+        'The order will arrive later than the expected travel time plus the configured tolerance.',
+        evidence,
+      )
+    : notDelayed('The current estimate is within the expected delivery window.', evidence);
 }

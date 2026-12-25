@@ -27,6 +27,13 @@ export async function signAccessToken(
 }
 
 export async function verifyAccessToken(token: string, config: JwtConfig): Promise<AuthPrincipal> {
+  return (await verifyTokenWithExpiry(token, config)).principal;
+}
+
+export async function verifyTokenWithExpiry(
+  token: string,
+  config: JwtConfig,
+): Promise<{ principal: AuthPrincipal; expiresAtMs: number }> {
   try {
     const { payload } = await jwtVerify(token, secretKey(config.JWT_SECRET), {
       issuer: config.JWT_ISSUER,
@@ -38,14 +45,15 @@ export async function verifyAccessToken(token: string, config: JwtConfig): Promi
     if (
       typeof payload.sub !== 'string' ||
       !UUID_PATTERN.test(payload.sub) ||
-      !isAuthRole(payload.role)
+      !isAuthRole(payload.role) ||
+      typeof payload.exp !== 'number'
     ) {
       throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is invalid.');
     }
 
     return {
-      userId: payload.sub,
-      role: payload.role,
+      principal: { userId: payload.sub, role: payload.role },
+      expiresAtMs: payload.exp * 1000,
     };
   } catch (error: unknown) {
     if (error instanceof AppError) {

@@ -1,4 +1,5 @@
 import type { Redis } from 'ioredis';
+import { connectRedis } from '../../infrastructure/redis/client.js';
 import { riderLocationKey } from '../../infrastructure/redis/location-keys.js';
 import { readRiderLastSeenMs } from '../../infrastructure/redis/location-update.js';
 
@@ -22,6 +23,7 @@ export async function readRiderLocation(
   redis: Redis,
   riderId: string,
 ): Promise<RiderLocationSnapshot | null> {
+  await connectRedis(redis);
   const [hash, lastSeenMs] = await Promise.all([
     redis.hgetall(riderLocationKey(riderId)),
     readRiderLastSeenMs(redis, riderId),

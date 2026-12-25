@@ -10,6 +10,7 @@ import {
 } from '../../infrastructure/redis/rider-presence.js';
 import { withTransactionRetry } from '../../shared/database/transaction-retry.js';
 import { getLogger } from '../../shared/observability/logger.js';
+import { notifyOrderChanged } from '../tracking/notify.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
 import { releaseOfferReservation } from './release.js';
 
@@ -214,15 +215,18 @@ export async function expireDueOffers(options: {
     for (let offer = queue.shift(); offer; offer = queue.shift()) {
       const current = offer;
       try {
+        // Read again, because the rider may have pinged while other offers were being cleared.
+        const latest = await tryObserveRiders(options.redis, [current.riderId]);
         await withTransactionRetry('dispatch.clear_offer', () =>
           clearOffer(options.prisma, current, {
             offline:
-              presence !== null &&
-              isRiderOffline(presence, current.riderId, options.env.RIDER_OFFLINE_SECONDS),
-            lastSeenMs: presence?.lastSeenMs.get(current.riderId) ?? null,
+              latest !== null &&
+              isRiderOffline(latest, current.riderId, options.env.RIDER_OFFLINE_SECONDS),
+            lastSeenMs: latest?.lastSeenMs.get(current.riderId) ?? null,
           }),
         );
         cleared += 1;
+        notifyOrderChanged(options.redis, current.orderId);
       } catch (error: unknown) {
         failed += 1;
         getLogger().error(

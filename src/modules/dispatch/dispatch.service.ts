@@ -6,18 +6,27 @@ import type { Env } from '../../config/env.js';
 import { withTransactionRetry } from '../../shared/database/transaction-retry.js';
 import { getLogger } from '../../shared/observability/logger.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
-import { nextDispatchDelayMs } from './backoff.js';
-import { findNearbyFreshRiders } from './candidates.js';
+import { alertOperations, markForAttention } from '../orders/attention.js';
+import { etaConfigFromEnv } from '../tracking/snapshot.service.js';
+import { travelMinutes } from '../tracking/eta.js';
+import { dispatchRetryDelayMs } from './backoff.js';
+import { findNearbyFreshRiders, type NearbyRider } from './candidates.js';
 
 export const DISPATCH_CONSUMER_NAME = 'tomato-dispatch';
 
 const CONTENTION_RETRY_MS = 1000;
-/** Backoff step used when Redis was down. Such a retry is not counted, so the delay is fixed. */
-const REDIS_OUTAGE_BACKOFF_STEP = 2;
+/** Such a retry is not counted, because no rider search took place. */
+const REDIS_OUTAGE_RETRY_MS = 10_000;
+/**
+ * Offers one rider can get for an order before an operator queues it again. Without a limit, a few
+ * riders who ignore offers would keep an order circling for ever once their cooldown ends.
+ */
+const MAX_OFFERS_PER_RIDER = 3;
 
 type OrderState = {
   status: string;
   payment_status: string;
+  dispatch_status: string;
   assigned_rider_id: string | null;
 };
 
@@ -35,6 +44,8 @@ function isDispatchable(order: OrderState | undefined): order is OrderState {
   return (
     order?.status === 'READY' &&
     order.payment_status === 'SUCCEEDED' &&
+    // Only an operator starts dispatch again, which changes this status first.
+    order.dispatch_status !== 'EXHAUSTED' &&
     order.assigned_rider_id === null
   );
 }
@@ -48,7 +59,7 @@ async function lockOrderForDispatch(
   options: DispatchInput,
 ): Promise<LockedOrder | null> {
   const rows = await tx.$queryRaw<LockedOrder[]>`
-    SELECT status::text, payment_status::text, assigned_rider_id,
+    SELECT status::text, payment_status::text, dispatch_status::text, assigned_rider_id,
       dispatch_round, dispatch_attempt_count
     FROM orders
     WHERE id = ${options.orderId}::uuid
@@ -71,6 +82,25 @@ async function lockOrderForDispatch(
   return order;
 }
 
+/** This order may be offered to rider `r` now. */
+function mayReceiveOffer(options: DispatchInput & { round: number }): Prisma.Sql {
+  return Prisma.sql`
+    r.is_active AND u.is_active AND r.active_load < r.capacity
+    AND NOT EXISTS (
+      SELECT 1 FROM offers recent
+      WHERE recent.order_id = ${options.orderId}::uuid
+        AND recent.rider_id = r.user_id
+        AND recent.created_at >
+          clock_timestamp() - (${options.env.DISPATCH_RIDER_COOLDOWN_SECONDS} * INTERVAL '1 second')
+    )
+    AND (
+      SELECT COUNT(*) FROM offers earlier
+      WHERE earlier.order_id = ${options.orderId}::uuid
+        AND earlier.rider_id = r.user_id
+        AND earlier.dispatch_round = ${options.round}
+    ) < ${MAX_OFFERS_PER_RIDER}`;
+}
+
 /**
  * Reserves one slot on the nearest free rider and creates the offer, in one statement, so the
  * number of full riders nearby does not matter and at most one rider row is locked. The caller
@@ -78,31 +108,30 @@ async function lockOrderForDispatch(
  */
 async function reserveNearestRider(
   tx: Prisma.TransactionClient,
-  options: DispatchInput & { offerId: string; round: number; riderIds: string[]; wait: boolean },
+  options: DispatchInput & {
+    offerId: string;
+    round: number;
+    riders: NearbyRider[];
+    wait: boolean;
+  },
 ): Promise<string | null> {
   // First pass over riders another transaction is changing right now. If only those are left, the
   // second call waits for the nearest one, whose free slot the UPDATE then checks again.
   const lock = options.wait ? Prisma.empty : Prisma.sql`FOR UPDATE OF r SKIP LOCKED`;
   const rows = await tx.$queryRaw<Array<{ rider_id: string }>>`
     WITH nearest AS (
-      SELECT r.user_id
-      FROM unnest(${options.riderIds}::uuid[]) WITH ORDINALITY AS candidate(rider_id, position)
+      SELECT r.user_id, candidate.travel_minutes
+      FROM unnest(
+        ${options.riders.map((rider) => rider.id)}::uuid[],
+        ${options.riders.map((rider) => travelMinutes(rider.distanceKm, etaConfigFromEnv(options.env)))}::float8[]
+      ) WITH ORDINALITY AS candidate(rider_id, travel_minutes, position)
       INNER JOIN riders r ON r.user_id = candidate.rider_id
       INNER JOIN users u ON u.id = r.user_id
-      WHERE r.is_active
-        AND u.is_active
-        AND r.active_load < r.capacity
+      WHERE ${mayReceiveOffer(options)}
         AND NOT EXISTS (
           SELECT 1 FROM offers active
           WHERE active.order_id = ${options.orderId}::uuid
             AND active.status IN ('PENDING', 'ACCEPTED')
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM offers recent
-          WHERE recent.order_id = ${options.orderId}::uuid
-            AND recent.rider_id = r.user_id
-            AND recent.created_at >
-              clock_timestamp() - (${options.env.DISPATCH_RIDER_COOLDOWN_SECONDS} * INTERVAL '1 second')
         )
       ORDER BY candidate.position
       LIMIT 1
@@ -115,9 +144,13 @@ async function reserveNearestRider(
         AND active_load < capacity
       RETURNING user_id
     )
-    INSERT INTO offers (id, order_id, rider_id, dispatch_round, status, created_at, expires_at)
+    INSERT INTO offers (
+      id, order_id, rider_id, dispatch_round, status, created_at, expires_at,
+      pickup_travel_minutes
+    )
     SELECT ${options.offerId}::uuid, ${options.orderId}::uuid, reserved.user_id, ${options.round},
-      'PENDING', clock.now, clock.now + (${options.env.OFFER_TTL_SECONDS} * INTERVAL '1 second')
+      'PENDING', clock.now, clock.now + (${options.env.OFFER_TTL_SECONDS} * INTERVAL '1 second'),
+      (SELECT travel_minutes FROM nearest)
     FROM reserved, (SELECT clock_timestamp() AS now) AS clock
     RETURNING rider_id
   `;
@@ -127,7 +160,7 @@ async function reserveNearestRider(
 /** Tells apart "nobody is free", "someone took the slot first" and "already offered". */
 async function readReservationBlockers(
   tx: Prisma.TransactionClient,
-  options: DispatchInput & { riderIds: string[] },
+  options: DispatchInput & { round: number; riders: NearbyRider[] },
 ): Promise<{ hasActiveOffer: boolean; hasFreeRider: boolean }> {
   const rows = await tx.$queryRaw<Array<{ has_active_offer: boolean; has_free_rider: boolean }>>`
     SELECT
@@ -138,15 +171,8 @@ async function readReservationBlockers(
       EXISTS (
         SELECT 1 FROM riders r
         INNER JOIN users u ON u.id = r.user_id
-        WHERE r.user_id = ANY(${options.riderIds}::uuid[])
-          AND r.is_active AND u.is_active AND r.active_load < r.capacity
-          AND NOT EXISTS (
-            SELECT 1 FROM offers recent
-            WHERE recent.order_id = ${options.orderId}::uuid
-              AND recent.rider_id = r.user_id
-              AND recent.created_at >
-                clock_timestamp() - (${options.env.DISPATCH_RIDER_COOLDOWN_SECONDS} * INTERVAL '1 second')
-          )
+        WHERE r.user_id = ANY(${options.riders.map((rider) => rider.id)}::uuid[])
+          AND ${mayReceiveOffer(options)}
       ) AS has_free_rider
   `;
   return {
@@ -155,61 +181,86 @@ async function readReservationBlockers(
   };
 }
 
-/** Stores the next attempt as a delayed outbox event, so it survives any crash. */
+/**
+ * Stores the next attempt as a delayed outbox event, so it survives any crash. A counted attempt
+ * uses up one of DISPATCH_RETRY_DELAYS_SECONDS; when none is left, the order goes to operations
+ * instead. The count is stored on the order and starts again only when a rider accepts or an
+ * operator queues the order. Returns true when dispatch gave up.
+ */
 async function scheduleRetry(
   tx: Prisma.TransactionClient,
-  options: DispatchInput & { order: LockedOrder; delayMs: number; countAttempt: boolean },
-): Promise<void> {
-  const { env, order } = options;
-  const attempt = order.dispatch_attempt_count + (options.countAttempt ? 1 : 0);
-  const exhausted = options.countAttempt && attempt >= env.DISPATCH_MAX_RAPID_ATTEMPTS;
-  const delayMs = exhausted ? env.DISPATCH_RIDER_COOLDOWN_SECONDS * 1000 : options.delayMs;
-  const availableAt = new Date(Date.now() + delayMs);
+  options: DispatchInput & {
+    order: LockedOrder;
+    /** A fixed delay for an attempt that does not count. */
+    uncountedDelayMs?: number;
+  },
+): Promise<boolean> {
+  const { env, order, orderId } = options;
+  const retry = order.dispatch_attempt_count + 1;
+  const delayMs =
+    options.uncountedDelayMs ?? dispatchRetryDelayMs(retry, env.DISPATCH_RETRY_DELAYS_SECONDS);
+  if (delayMs === null) {
+    await markForAttention(tx, orderId, 'DISPATCH_EXHAUSTED', {
+      data: { dispatchStatus: 'EXHAUSTED', nextDispatchAt: null },
+      details: { retries: order.dispatch_attempt_count, dispatch_round: order.dispatch_round },
+    });
+    return true;
+  }
 
+  const availableAt = new Date(Date.now() + delayMs);
   await tx.order.updateMany({
-    where: { id: options.orderId },
+    where: { id: orderId },
     data: {
       dispatchStatus: 'WAITING_FOR_RIDER',
       nextDispatchAt: availableAt,
-      dispatchAttemptCount: exhausted ? 0 : attempt,
-      dispatchRound: order.dispatch_round + (exhausted ? 1 : 0),
+      dispatchAttemptCount: options.uncountedDelayMs === undefined ? retry : undefined,
     },
   });
+  if (order.dispatch_status !== 'WAITING_FOR_RIDER') {
+    // Tracking orders updates by event number, so every change that customers see needs one.
+    await insertOrderEvent(tx, { orderId, eventType: 'dispatch.waiting_for_rider', payload: {} });
+  }
   await insertOutboxEvent(tx, {
-    aggregateId: options.orderId,
+    aggregateId: orderId,
     eventType: 'dispatch.requested',
-    payload: { order_id: options.orderId },
+    payload: { order_id: orderId },
     availableAt,
   });
+  return false;
 }
 
 /**
  * Tries again later because this attempt could not run. An unexpected failure counts as an attempt,
- * so an order that keeps failing backs off. A Redis outage does not: no rider search took place.
+ * so an order that keeps failing ends with an operator. A Redis outage does not count.
  */
 export async function deferDispatch(
   options: DispatchInput & { countAttempt: boolean },
 ): Promise<void> {
-  await withTransactionRetry('dispatch.defer', () =>
+  const gaveUp = await withTransactionRetry('dispatch.defer', () =>
     options.prisma.$transaction(async (tx) => {
       const order = await lockOrderForDispatch(tx, options);
       if (
         !order ||
-        (await readReservationBlockers(tx, { ...options, riderIds: [] })).hasActiveOffer
+        (
+          await readReservationBlockers(tx, {
+            ...options,
+            round: order.dispatch_round,
+            riders: [],
+          })
+        ).hasActiveOffer
       ) {
-        return;
+        return false;
       }
-      await scheduleRetry(tx, {
+      return await scheduleRetry(tx, {
         ...options,
         order,
-        delayMs: nextDispatchDelayMs(
-          options.countAttempt ? order.dispatch_attempt_count + 1 : REDIS_OUTAGE_BACKOFF_STEP,
-          options.env.DISPATCH_RETRY_BASE_SECONDS,
-          options.env.DISPATCH_RETRY_MAX_SECONDS,
-        ),
+        uncountedDelayMs: options.countAttempt ? undefined : REDIS_OUTAGE_RETRY_MS,
       });
     }, DISPATCH_TRANSACTION_OPTIONS),
   );
+  if (gaveUp) {
+    alertOperations(options.orderId, 'DISPATCH_EXHAUSTED');
+  }
 }
 
 export async function handleDispatchRequested(
@@ -219,7 +270,8 @@ export async function handleDispatchRequested(
   const [order] = await prisma.$queryRaw<
     Array<OrderState & { lat: number; lng: number; handled: boolean }>
   >`
-    SELECT o.status::text, o.payment_status::text, o.assigned_rider_id, r.lat, r.lng,
+    SELECT o.status::text, o.payment_status::text, o.dispatch_status::text,
+      o.assigned_rider_id, r.lat, r.lng,
       EXISTS (
         SELECT 1 FROM offers
         WHERE order_id = o.id AND status IN ('PENDING', 'ACCEPTED')
@@ -235,9 +287,9 @@ export async function handleDispatchRequested(
     return;
   }
 
-  let riderIds: string[];
+  let riders: NearbyRider[];
   try {
-    riderIds = await findNearbyFreshRiders({
+    riders = await findNearbyFreshRiders({
       redis: options.redis,
       restaurantLat: order.lat,
       restaurantLng: order.lng,
@@ -250,23 +302,23 @@ export async function handleDispatchRequested(
     return;
   }
 
-  await withTransactionRetry('dispatch.reserve', () =>
+  const gaveUp = await withTransactionRetry('dispatch.reserve', () =>
     prisma.$transaction(async (tx) => {
       const locked = await lockOrderForDispatch(tx, options);
       if (!locked) {
-        return;
+        return false;
       }
 
       const offerId = randomUUID();
-      const reservation = { ...options, offerId, round: locked.dispatch_round, riderIds };
-      let riderId = riderIds.length
+      const reservation = { ...options, offerId, round: locked.dispatch_round, riders };
+      let riderId = riders.length
         ? await reserveNearestRider(tx, { ...reservation, wait: false })
         : null;
       let hasFreeRider = false;
       if (!riderId) {
-        const blockers = await readReservationBlockers(tx, { ...options, riderIds });
+        const blockers = await readReservationBlockers(tx, reservation);
         if (blockers.hasActiveOffer) {
-          return;
+          return false;
         }
         hasFreeRider = blockers.hasFreeRider;
         if (hasFreeRider) {
@@ -275,20 +327,12 @@ export async function handleDispatchRequested(
       }
 
       if (!riderId) {
-        await scheduleRetry(tx, {
+        return await scheduleRetry(tx, {
           ...options,
           order: locked,
           // Losing a race for the last slot says nothing about the next free rider.
-          countAttempt: !hasFreeRider,
-          delayMs: hasFreeRider
-            ? CONTENTION_RETRY_MS
-            : nextDispatchDelayMs(
-                locked.dispatch_attempt_count + 1,
-                env.DISPATCH_RETRY_BASE_SECONDS,
-                env.DISPATCH_RETRY_MAX_SECONDS,
-              ),
+          uncountedDelayMs: hasFreeRider ? CONTENTION_RETRY_MS : undefined,
         });
-        return;
       }
 
       await tx.order.updateMany({
@@ -305,6 +349,10 @@ export async function handleDispatchRequested(
         eventType: 'dispatch.offer_created',
         payload: { order_id: orderId, offer_id: offerId, rider_id: riderId },
       });
+      return false;
     }, DISPATCH_TRANSACTION_OPTIONS),
   );
+  if (gaveUp) {
+    alertOperations(orderId, 'DISPATCH_EXHAUSTED');
+  }
 }

@@ -72,6 +72,11 @@ services:
       PORT: ${PORT:-3000}
       REDIS_URL: redis://redis:6379
       KAFKA_BROKERS: kafka:9092
+      # No value here: taken from the host environment or .env.
+      DATABASE_URL:
+      DIRECT_URL:
+      JWT_SECRET:
+      WEBHOOK_SECRET:
       NODE_OPTIONS: --max-old-space-size=${API_NODE_MAX_OLD_SPACE_MB:-384}
     ports:
       - '${PORT:-3000}:${PORT:-3000}'
@@ -112,12 +117,30 @@ services:
       PORT: ${PORT:-3000}
       REDIS_URL: redis://redis:6379
       KAFKA_BROKERS: kafka:9092
+      # No value here: taken from the host environment or .env.
+      DATABASE_URL:
+      DIRECT_URL:
+      JWT_SECRET:
+      WEBHOOK_SECRET:
       NODE_OPTIONS: --max-old-space-size=${WORKER_NODE_MAX_OLD_SPACE_MB:-384}
     depends_on:
       redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
+    healthcheck:
+      # The worker refreshes this file every 10 seconds once all its background jobs run.
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "process.exit(Date.now() - require('fs').statSync('/tmp/tomato-worker.alive').mtimeMs < 30000 ? 0 : 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     logging:
       driver: json-file
       options:

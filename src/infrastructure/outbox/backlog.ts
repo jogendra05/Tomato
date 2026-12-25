@@ -10,12 +10,17 @@ export async function readOutboxBacklog(prisma: PrismaClient): Promise<OutboxBac
   const rows = await prisma.$queryRaw<
     Array<{ dead_lettered: number; oldest_waiting_seconds: number }>
   >`
+    -- Two reads, because each condition has its own partial index.
     SELECT
-      COUNT(*) FILTER (WHERE dead_lettered_at IS NOT NULL)::int AS dead_lettered,
-      GREATEST(0, COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(available_at)
-        FILTER (WHERE dead_lettered_at IS NULL)), 0))::float8 AS oldest_waiting_seconds
-    FROM outbox_events
-    WHERE published_at IS NULL
+      (
+        SELECT COUNT(*)::int FROM outbox_events
+        WHERE published_at IS NULL AND dead_lettered_at IS NOT NULL
+      ) AS dead_lettered,
+      (
+        SELECT GREATEST(0, COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(available_at)), 0))::float8
+        FROM outbox_events
+        WHERE published_at IS NULL AND dead_lettered_at IS NULL
+      ) AS oldest_waiting_seconds
   `;
   return {
     deadLettered: rows[0]?.dead_lettered ?? 0,

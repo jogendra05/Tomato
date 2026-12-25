@@ -34,6 +34,12 @@ enum DispatchStatus {
   QUEUED
   WAITING_FOR_RIDER
   ASSIGNED
+  EXHAUSTED
+}
+
+enum OpsAttentionReason {
+  RESTAURANT_TIMEOUT
+  DISPATCH_EXHAUSTED
 }
 
 enum OfferStatus {
@@ -148,6 +154,9 @@ model Order {
   assignedRiderId       String?        @map("assigned_rider_id") @db.Uuid
   refundRequired        Boolean        @default(false) @map("refund_required")
   cancellationReason    String?        @map("cancellation_reason")
+  acceptDeadlineAt      DateTime?      @map("accept_deadline_at") @db.Timestamptz(6)
+  opsAttentionReason    OpsAttentionReason? @map("ops_attention_reason")
+  opsAttentionAt        DateTime?      @map("ops_attention_at") @db.Timestamptz(6)
   acceptedAt            DateTime?      @map("accepted_at") @db.Timestamptz(6)
   readyAt               DateTime?      @map("ready_at") @db.Timestamptz(6)
   pickedUpAt            DateTime?      @map("picked_up_at") @db.Timestamptz(6)
@@ -239,6 +248,7 @@ model Offer {
   acceptedAt             DateTime?   @map("accepted_at") @db.Timestamptz(6)
   rejectedAt             DateTime?   @map("rejected_at") @db.Timestamptz(6)
   reservationReleasedAt  DateTime?   @map("reservation_released_at") @db.Timestamptz(6)
+  pickupTravelMinutes    Float?      @map("pickup_travel_minutes")
 
   order Order @relation(fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   rider Rider @relation(fields: [riderId], references: [userId], onDelete: Restrict, onUpdate: Restrict)
@@ -289,6 +299,7 @@ model ConsumerInbox {
   processedAt  DateTime @default(now()) @map("processed_at") @db.Timestamptz(6)
 
   @@id([consumerName, eventId])
+  @@index([processedAt])
   @@map("consumer_inbox")
 }
 
@@ -304,5 +315,6 @@ model DelayAssessment {
 
   @@index([orderId, assessedAt(sort: Desc)])
   @@index([reasonCode, assessedAt])
+  @@index([assessedAt, id])
   @@map("delay_assessments")
 }

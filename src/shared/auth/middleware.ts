@@ -1,13 +1,15 @@
 import type { NextFunction, Request, Response } from 'express';
 import { AppError } from '../errors/app-error.js';
-import { readBearerToken, verifyAccessToken, type JwtConfig } from './jwt.js';
+import { readBearerToken, verifyTokenWithExpiry, type JwtConfig } from './jwt.js';
 import type { AuthRole } from './types.js';
 
 export function authenticate(config: JwtConfig) {
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     try {
       const token = readBearerToken(req.header('authorization'));
-      req.auth = await verifyAccessToken(token, config);
+      const { principal, expiresAtMs } = await verifyTokenWithExpiry(token, config);
+      req.auth = principal;
+      req.authExpiresAtMs = expiresAtMs;
       next();
     } catch (error: unknown) {
       next(error);

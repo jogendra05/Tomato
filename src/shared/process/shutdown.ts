@@ -46,6 +46,8 @@ function forceExit(code: number): void {
 export function registerShutdownHooks(options: {
   processName: string;
   server?: Server;
+  /** Ends work that would otherwise keep connections open for ever. */
+  beforeServerClose?: () => Promise<void>;
   hooks: ShutdownHook[];
 }): void {
   installStdioGuards();
@@ -65,14 +67,24 @@ export function registerShutdownHooks(options: {
     safeLog('info', { process: options.processName, signal }, 'Shutdown signal received');
 
     try {
+      await options.beforeServerClose?.();
+    } catch (error: unknown) {
+      failed = true;
+      safeLog('error', { err: error, process: options.processName }, 'Shutdown hook failed');
+    }
+
+    try {
       if (options.server) {
         const server = options.server;
         await new Promise<void>((resolve, reject) => {
           const timeout = setTimeout(() => {
             server.closeAllConnections();
           }, 5000);
+          // A connection that has just finished its last response is idle only from then on.
+          const idle = setInterval(() => server.closeIdleConnections(), 50);
           server.close((error) => {
             clearTimeout(timeout);
+            clearInterval(idle);
             if (error) {
               reject(error);
               return;

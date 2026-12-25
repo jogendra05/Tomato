@@ -16,7 +16,7 @@ export type TrackingStatusEvent = {
   status: string;
   dispatch_status: string;
   assigned_rider_id: string | null;
-  sequence: number | null;
+  sequence: number;
 };
 
 export type TrackingEtaEvent = {
@@ -42,8 +42,17 @@ export type StatusPubSub = {
   status: string;
   dispatch_status: string;
   assigned_rider_id: string | null;
-  sequence: number | null;
+  sequence: number;
 };
+
+/** Sent right after a commit. Carries no state, because it can overtake older messages. */
+export function parseOrderChanged(value: unknown): string | null {
+  if (typeof value !== 'object' || value === null) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  return record.type === 'changed' && typeof record.order_id === 'string' ? record.order_id : null;
+}
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
@@ -80,21 +89,20 @@ export function parseStatusPubSub(value: unknown): StatusPubSub | null {
   if (record.type !== 'status' || typeof record.order_id !== 'string') {
     return null;
   }
-  if (typeof record.status !== 'string' || typeof record.dispatch_status !== 'string') {
+  if (
+    typeof record.status !== 'string' ||
+    typeof record.dispatch_status !== 'string' ||
+    !isFiniteNumber(record.sequence)
+  ) {
     return null;
   }
-  const assigned =
-    record.assigned_rider_id === null || typeof record.assigned_rider_id === 'string'
-      ? record.assigned_rider_id
-      : null;
-  const sequence =
-    record.sequence === null || isFiniteNumber(record.sequence) ? record.sequence : null;
+  const assigned = typeof record.assigned_rider_id === 'string' ? record.assigned_rider_id : null;
   return {
     type: 'status',
     order_id: record.order_id,
     status: record.status,
     dispatch_status: record.dispatch_status,
     assigned_rider_id: assigned,
-    sequence,
+    sequence: record.sequence,
   };
 }

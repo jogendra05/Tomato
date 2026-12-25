@@ -22,7 +22,7 @@ import { decideTransition } from './state-machine.js';
 type LockedOrder = Pick<
   Order,
   'id' | 'status' | 'paymentStatus' | 'customerId' | 'restaurantId' | 'assignedRiderId'
->;
+> & { acceptanceExpired: boolean };
 type ActiveOffer = Pick<Offer, 'id' | 'riderId' | 'status' | 'reservationReleasedAt'>;
 
 const orderInclude = { items: true } as const;
@@ -265,7 +265,8 @@ export async function updateOrderStatus(
         const locked = await tx.$queryRaw<LockedOrder[]>`
           SELECT id, status::text AS status, payment_status::text AS "paymentStatus",
             customer_id AS "customerId", restaurant_id AS "restaurantId",
-            assigned_rider_id AS "assignedRiderId"
+            assigned_rider_id AS "assignedRiderId",
+            COALESCE(accept_deadline_at <= clock_timestamp(), FALSE) AS "acceptanceExpired"
           FROM orders WHERE id = ${orderId}::uuid FOR UPDATE
         `;
         const order = locked[0];
@@ -418,6 +419,8 @@ async function cancelLockedOrder(
       dispatchStatus: 'NOT_QUEUED',
       nextDispatchAt: null,
       assignedRiderId: null,
+      opsAttentionReason: null,
+      opsAttentionAt: null,
       refundRequired: order.paymentStatus === 'SUCCEEDED',
     },
   });

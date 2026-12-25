@@ -117,7 +117,12 @@ export async function acceptRiderOffer(
         });
         await tx.order.update({
           where: { id: offer.orderId },
-          data: { assignedRiderId: riderId, dispatchStatus: 'ASSIGNED' },
+          data: {
+            assignedRiderId: riderId,
+            dispatchStatus: 'ASSIGNED',
+            // If this rider drops out, the search for the next one gets all its retries.
+            dispatchAttemptCount: 0,
+          },
         });
         await insertOrderEvent(tx, {
           orderId: offer.orderId,

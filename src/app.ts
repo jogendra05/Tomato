@@ -119,7 +119,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
     );
     if (options.redis) {
       const trackingHub =
-        options.trackingHub ?? createTrackingHub({ redis: options.redis, env: options.env });
+        options.trackingHub ??
+        createTrackingHub({
+          prisma: options.prisma,
+          redis: options.redis,
+          env: options.env,
+        });
       app.locals.trackingHub = trackingHub;
       app.use(
         '/api/orders',
@@ -140,6 +145,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       createRiderOfferRouter({
         env: options.env,
         prisma: options.prisma,
+        redis: options.redis,
       }),
     );
     if (options.redis) {

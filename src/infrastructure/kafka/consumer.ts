@@ -1,4 +1,4 @@
-import type { Consumer, EachMessagePayload, Kafka } from 'kafkajs';
+import type { Consumer, ConsumerRunConfig, Kafka, KafkaMessage } from 'kafkajs';
 import { isDependencyUnavailable } from '../../shared/errors/map-error.js';
 import { InvalidMessageError } from '../../shared/kafka/domain-event.js';
 import { DOMAIN_EVENTS_DLQ_TOPIC } from '../../shared/kafka/topics.js';
@@ -21,7 +21,20 @@ type ConsumerOptions = {
   topic: string;
   /** Partitions handled at once. Messages of one partition always stay in order. */
   concurrency?: number;
-  onMessage: (value: string) => Promise<void>;
+} & (
+  | { onMessage: (value: string) => Promise<void> }
+  | {
+      /** Messages of one partition given to `onMessages` together, in order. */
+      batchSize: number;
+      /** Must be safe to repeat. If it throws, nothing it was given counts as handled. */
+      onMessages: (values: string[]) => Promise<void>;
+    }
+);
+
+type MessageContext = {
+  topic: string;
+  partition: number;
+  heartbeat: () => Promise<void>;
 };
 
 async function disconnectQuietly(consumer: Consumer): Promise<void> {
@@ -59,19 +72,34 @@ function readTraceIds(value: string): { event_id?: string; correlation_id?: stri
 }
 
 /**
- * Returns when the message may be committed: it was handled, or it was moved to the dead-letter
- * topic because it can never be handled. While a dependency is down it waits, because giving up
- * would lose the message; the heartbeat keeps the consumer in its group meanwhile.
+ * Returns when the messages may be committed: they were handled, or they were moved to the
+ * dead-letter topic because they can never be handled. While a dependency is down it waits, because
+ * giving up would lose them; the heartbeat keeps the consumer in its group meanwhile. If several
+ * messages fail together, each is tried alone, so one bad message cannot take others with it.
  */
-async function processMessage(
+async function processMessages(
   options: ConsumerOptions,
-  { topic, partition, message, heartbeat }: EachMessagePayload,
+  context: MessageContext,
+  messages: KafkaMessage[],
   signal: AbortSignal,
 ): Promise<void> {
-  const position = { group_id: options.groupId, topic, partition, offset: message.offset };
-  const value = message.value?.toString('utf8');
-  if (!value) {
-    getLogger().warn(position, 'Kafka message has no value; skipped');
+  const { topic, partition, heartbeat } = context;
+  const first = messages[0];
+  if (!first) {
+    return;
+  }
+  const position = { group_id: options.groupId, topic, partition, offset: first.offset };
+  const values = messages
+    .map((message) => message.value?.toString('utf8'))
+    .filter((value): value is string => Boolean(value));
+  if (values.length < messages.length) {
+    getLogger().warn(
+      { ...position, skipped: messages.length - values.length },
+      'Kafka message has no value; skipped',
+    );
+  }
+  const [value] = values;
+  if (value === undefined) {
     return;
   }
 
@@ -79,16 +107,16 @@ async function processMessage(
   let outages = 0;
   for (;;) {
     try {
-      await options.onMessage(value);
+      await ('onMessages' in options ? options.onMessages(values) : options.onMessage(value));
       return;
     } catch (error: unknown) {
-      const context = { err: error, ...position, ...readTraceIds(value) };
+      const details = { err: error, ...position, messages: values.length, ...readTraceIds(value) };
       const invalid = error instanceof InvalidMessageError;
       if (!invalid && isDependencyUnavailable(error)) {
         outages += 1;
         const delayMs = Math.min(OUTAGE_RETRY_MAX_MS, OUTAGE_RETRY_BASE_MS * 2 ** (outages - 1));
         getLogger().error(
-          { ...context, outages, retry_in_ms: delayMs },
+          { ...details, outages, retry_in_ms: delayMs },
           'Kafka message waits for an unavailable dependency',
         );
         await wait(delayMs, signal);
@@ -96,9 +124,19 @@ async function processMessage(
         continue;
       }
 
+      if (messages.length > 1) {
+        getLogger().warn(details, 'Kafka messages failed together; trying each alone');
+        for (const message of messages) {
+          signal.throwIfAborted();
+          await processMessages(options, context, [message], signal);
+          await heartbeat();
+        }
+        return;
+      }
+
       failures += 1;
       if (!invalid && failures < MAX_MESSAGE_ATTEMPTS) {
-        getLogger().warn({ ...context, failures }, 'Kafka message failed; retrying');
+        getLogger().warn({ ...details, failures }, 'Kafka message failed; retrying');
         await wait(MESSAGE_RETRY_DELAY_MS * failures, signal);
         continue;
       }
@@ -109,22 +147,62 @@ async function processMessage(
         topic: DOMAIN_EVENTS_DLQ_TOPIC,
         messages: [
           {
-            key: message.key?.toString('utf8') ?? null,
+            key: first.key?.toString('utf8') ?? null,
             value,
             headers: {
               'x-consumer-group': options.groupId,
               'x-original-topic': topic,
               'x-original-partition': String(partition),
-              'x-original-offset': message.offset,
+              'x-original-offset': first.offset,
               'x-error': error instanceof Error ? error.name : 'UnknownError',
             },
           },
         ],
       });
-      getLogger().error({ ...context, failures }, 'Kafka message moved to the dead-letter topic');
+      getLogger().error({ ...details, failures }, 'Kafka message moved to the dead-letter topic');
       return;
     }
   }
+}
+
+function nextOffset(message: KafkaMessage): string {
+  return (BigInt(message.offset) + 1n).toString();
+}
+
+function messageHandler(
+  consumer: Consumer,
+  options: ConsumerOptions,
+  signal: AbortSignal,
+): Pick<ConsumerRunConfig, 'eachMessage' | 'eachBatch' | 'eachBatchAutoResolve'> {
+  if (!('onMessages' in options)) {
+    return {
+      eachMessage: async ({ topic, partition, message, heartbeat }) => {
+        await processMessages(options, { topic, partition, heartbeat }, [message], signal);
+        await consumer.commitOffsets([{ topic, partition, offset: nextOffset(message) }]);
+      },
+    };
+  }
+  const { batchSize } = options;
+  return {
+    eachBatchAutoResolve: false,
+    eachBatch: async ({ batch, resolveOffset, heartbeat, isRunning, isStale }) => {
+      const { topic, partition, messages } = batch;
+      for (let start = 0; start < messages.length; start += batchSize) {
+        if (!isRunning() || isStale()) {
+          return;
+        }
+        const chunk = messages.slice(start, start + batchSize);
+        const last = chunk.at(-1);
+        if (!last) {
+          return;
+        }
+        await processMessages(options, { topic, partition, heartbeat }, chunk, signal);
+        resolveOffset(last.offset);
+        await consumer.commitOffsets([{ topic, partition, offset: nextOffset(last) }]);
+        await heartbeat();
+      }
+    },
+  };
 }
 
 /**
@@ -176,13 +254,7 @@ async function joinGroup(
     await consumer.run({
       autoCommit: false,
       partitionsConsumedConcurrently: options.concurrency ?? 1,
-      eachMessage: async (payload) => {
-        const { topic, partition, message } = payload;
-        await processMessage(options, payload, signal);
-        await consumer.commitOffsets([
-          { topic, partition, offset: (BigInt(message.offset) + 1n).toString() },
-        ]);
-      },
+      ...messageHandler(consumer, options, signal),
     });
     await joined;
   } catch (error: unknown) {

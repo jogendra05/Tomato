@@ -7,6 +7,8 @@ import { isRiderLocationFresh } from '../riders/freshness.js';
 /** Bounds one dispatch. Far above the riders expected within one restaurant's radius. */
 const MAX_CANDIDATES = 1000;
 
+export type NearbyRider = { id: string; distanceKm: number };
+
 /** Riders with a fresh location inside the radius, nearest first. PostgreSQL decides who is free. */
 export async function findNearbyFreshRiders(options: {
   redis: Redis;
@@ -14,7 +16,7 @@ export async function findNearbyFreshRiders(options: {
   restaurantLng: number;
   radiusKm: number;
   offlineSeconds: number;
-}): Promise<string[]> {
+}): Promise<NearbyRider[]> {
   await connectRedis(options.redis);
   const nearby = (await options.redis.geosearch(
     RIDER_GEO_KEY,
@@ -27,17 +29,22 @@ export async function findNearbyFreshRiders(options: {
     'ASC',
     'COUNT',
     MAX_CANDIDATES,
-  )) as string[];
+    'WITHDIST',
+  )) as Array<[riderId: string, distanceKm: string]>;
   if (nearby.length === 0) {
     return [];
   }
 
-  const presence = await readRiderPresence(options.redis, nearby);
-  return nearby.filter((riderId) => {
+  const presence = await readRiderPresence(
+    options.redis,
+    nearby.map(([riderId]) => riderId),
+  );
+  const fresh = nearby.filter(([riderId]) => {
     const lastSeenMs = presence.lastSeenMs.get(riderId);
     return (
       lastSeenMs !== undefined &&
       isRiderLocationFresh(lastSeenMs, presence.nowMs, options.offlineSeconds)
     );
   });
+  return fresh.map(([id, distanceKm]) => ({ id, distanceKm: Number(distanceKm) }));
 }
