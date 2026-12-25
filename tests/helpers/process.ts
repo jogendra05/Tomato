@@ -14,7 +14,7 @@ export const DUMMY_PROCESS_ENV: NodeJS.ProcessEnv = {
   DIRECT_URL: 'postgres://user:pass@127.0.0.1:1/tomato',
   REDIS_URL: 'redis://127.0.0.1:1',
   KAFKA_BROKERS: '127.0.0.1:1',
-  JWT_SECRET: 'test-jwt-secret-16',
+  JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
   WEBHOOK_SECRET: 'test-webhook-secret',
 };
 

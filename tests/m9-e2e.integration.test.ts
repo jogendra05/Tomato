@@ -64,7 +64,7 @@ describeIntegration('M9 integrated system', () => {
       DIRECT_URL: databaseUrl,
       REDIS_URL: redisUrl,
       KAFKA_BROKERS: kafkaBrokers,
-      JWT_SECRET: 'test-jwt-secret-16',
+      JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
       WEBHOOK_SECRET: 'test-webhook-secret',
       EVAL_ACTORS_ENABLED: 'true',
       AI_ENABLED: 'false',
@@ -440,7 +440,7 @@ describeIntegration('M9 integrated system', () => {
       ...VALID_ENV,
       DATABASE_URL: databaseUrl,
       DIRECT_URL: databaseUrl,
-      JWT_SECRET: 'test-jwt-secret-16',
+      JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
     });
     const expired = await signAccessToken({ userId: customer.id, role: 'CUSTOMER' }, env, 1);
     await new Promise((resolve) => {
@@ -576,14 +576,14 @@ describeIntegration('M9 integrated system', () => {
       expect(hooked.status).toBe(404);
       const body = (await hooked.json()) as { error: { code: string; message: string } };
       expect(body.error.code).toBe('EVAL_HOOK_DISABLED');
-      expect(JSON.stringify(body)).not.toContain('test-jwt-secret-16');
+      expect(JSON.stringify(body)).not.toContain('test-jwt-secret-that-is-at-least-32-bytes');
       expect(JSON.stringify(body)).not.toContain('test-webhook-secret');
     } finally {
       disabled.child.kill('SIGTERM');
       await waitForExit(disabled.child, 12_000);
     }
 
-    expect(api.stdout + api.stderr).not.toContain('test-jwt-secret-16');
+    expect(api.stdout + api.stderr).not.toContain('test-jwt-secret-that-is-at-least-32-bytes');
     expect(worker.stdout + worker.stderr).not.toContain('test-webhook-secret');
   }, 20_000);
 });

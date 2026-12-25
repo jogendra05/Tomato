@@ -5,7 +5,7 @@ export const VALID_ENV: NodeJS.ProcessEnv = {
   DIRECT_URL: 'postgres://user:pass@localhost:5432/tomato',
   REDIS_URL: 'redis://localhost:6379',
   KAFKA_BROKERS: 'localhost:9092',
-  JWT_SECRET: 'test-jwt-secret-16',
+  JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
   WEBHOOK_SECRET: 'test-webhook-secret',
 };
 

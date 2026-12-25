@@ -77,4 +77,31 @@ describe('payment webhook signature', () => {
       }),
     ).toThrowError(/invalid/i);
   });
+
+  const verify = (headerValue: string, nowSeconds: number) => () => {
+    verifyWebhookSignature({ headerValue, rawBody, secret, toleranceSeconds: 300, nowSeconds });
+  };
+
+  it.each([63, 65, 66, 128])('rejects a correct signature resized to %i hex characters', (size) => {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const header = sign(timestamp);
+    const prefix = header.length - 64;
+    const digest = header.slice(prefix);
+    for (const padded of [digest.repeat(2), `${digest}${'0'.repeat(64)}`]) {
+      expect(verify(header.slice(0, prefix) + padded.slice(0, size), timestamp)).toThrowError(
+        expect.objectContaining({ statusCode: 401, code: 'UNAUTHORIZED' }) as Error,
+      );
+    }
+  });
+
+  it('rejects non-hex text of the right length and accepts uppercase hex', () => {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const [time, signature] = sign(timestamp).split(',v1=') as [string, string];
+    for (const bad of [`${signature.slice(0, 63)}g`, `${signature.slice(0, 62)}\u00e9`, '']) {
+      expect(verify(`${time},v1=${bad}`, timestamp)).toThrowError(
+        expect.objectContaining({ statusCode: 400, code: 'MALFORMED_SIGNATURE' }) as Error,
+      );
+    }
+    expect(verify(`${time},v1=${signature.toUpperCase()}`, timestamp)).not.toThrow();
+  });
 });

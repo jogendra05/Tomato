@@ -89,7 +89,7 @@ describeIntegration('M7 API and worker tracking path', () => {
       DIRECT_URL: databaseUrl,
       REDIS_URL: redisUrl,
       KAFKA_BROKERS: kafkaBrokers,
-      JWT_SECRET: 'test-jwt-secret-16',
+      JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
       WEBHOOK_SECRET: 'test-webhook-secret',
       EVAL_ACTORS_ENABLED: 'true',
       SSE_HEARTBEAT_SECONDS: '1',
