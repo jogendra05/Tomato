@@ -1,5 +1,6 @@
 import { loadEnv, EnvValidationError } from './config/env.js';
 import { disconnectKafka, getKafkaAdapter } from './infrastructure/kafka/client.js';
+import { ensureDomainTopics } from './infrastructure/kafka/topics.js';
 import { connectRedis, disconnectRedis, getRedisClient } from './infrastructure/redis/client.js';
 import { disconnectPrisma, getPrismaClient } from './shared/database/prisma.js';
 import { createLogger, setLogger } from './shared/observability/logger.js';
@@ -62,6 +63,26 @@ async function main(): Promise<void> {
     await connectRedis(redis);
   } catch (error: unknown) {
     logger.error({ err: error }, 'Worker Redis connect failed; dispatch will retry');
+  }
+
+  // Consumers cannot subscribe to a topic that does not exist, and the broker does not
+  // auto-create topics, so a new broker must be bootstrapped before any consumer starts.
+  let topicsReady = false;
+  while (!topicsReady) {
+    try {
+      await ensureDomainTopics({
+        kafka: kafka.kafka,
+        partitions: env.KAFKA_NUM_PARTITIONS,
+        retentionMs: env.KAFKA_RETENTION_MS,
+        retentionBytes: env.KAFKA_RETENTION_BYTES,
+      });
+      topicsReady = true;
+    } catch (error: unknown) {
+      logger.error({ err: error }, 'Kafka topic bootstrap failed; retrying');
+      await new Promise((resolve) => {
+        setTimeout(resolve, 1000);
+      });
+    }
   }
 
   while (!handles.dispatchStop || !handles.trackingStop) {
