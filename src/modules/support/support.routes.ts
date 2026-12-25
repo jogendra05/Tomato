@@ -9,12 +9,12 @@ import { asyncHandler } from '../../shared/http/async-handler.js';
 import type { SupportProvider } from './provider.js';
 import { askSupport, listDelayAssessments } from './support.service.js';
 
-const askSchema = z.object({
+export const askSchema = z.object({
   order_id: z.string().uuid(),
   question: z.string().trim().min(1).max(500),
 });
 
-const delaysQuerySchema = z.object({
+export const delaysQuerySchema = z.object({
   reason_code: z
     .enum([
       'PAYMENT_PENDING',

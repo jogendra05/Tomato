@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
+import { getCurrentCorrelationId } from '../../shared/http/request-context.js';
 
 function toJsonValue(value: Record<string, unknown>): Prisma.InputJsonValue {
   return value as Prisma.InputJsonValue;
@@ -17,7 +18,7 @@ export async function insertOutboxEvent(
   },
 ): Promise<void> {
   const eventId = randomUUID();
-  const correlationId = options.correlationId ?? eventId;
+  const correlationId = options.correlationId ?? getCurrentCorrelationId() ?? eventId;
   await tx.outboxEvent.create({
     data: {
       id: eventId,
@@ -38,24 +39,34 @@ export async function insertOutboxEvent(
   });
 }
 
+async function nextOrderEventSequence(
+  tx: Prisma.TransactionClient,
+  orderId: string,
+): Promise<number> {
+  const last = await tx.orderEvent.findFirst({
+    where: { orderId },
+    orderBy: { sequence: 'desc' },
+    select: { sequence: true },
+  });
+  return (last?.sequence ?? 0) + 1;
+}
+
 export async function insertOrderEvent(
   tx: Prisma.TransactionClient,
   options: {
     orderId: string;
     eventType: string;
     payload: Record<string, unknown>;
+    /** Set only when the order was created in this transaction, so no earlier event can exist. */
+    sequence?: number;
   },
 ): Promise<void> {
-  const last = await tx.orderEvent.findFirst({
-    where: { orderId: options.orderId },
-    orderBy: { sequence: 'desc' },
-    select: { sequence: true },
-  });
+  const sequence = options.sequence ?? (await nextOrderEventSequence(tx, options.orderId));
 
   await tx.orderEvent.create({
     data: {
       orderId: options.orderId,
-      sequence: (last?.sequence ?? 0) + 1,
+      sequence,
       eventType: options.eventType,
       payload: toJsonValue(options.payload),
     },

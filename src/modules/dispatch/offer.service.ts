@@ -1,4 +1,6 @@
 import type { PrismaClient } from '@prisma/client';
+import { INTERACTIVE_TRANSACTION_OPTIONS } from '../../config/constants.js';
+import { assertActiveAccount } from '../../shared/auth/account.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
@@ -59,6 +61,7 @@ export async function acceptRiderOffer(
   offerId: string,
 ): Promise<{ order_id: string; offer_id: string; status: 'ASSIGNED' }> {
   try {
+    await assertActiveAccount(prisma, { userId: riderId, role: 'RIDER' });
     return await prisma.$transaction(async (tx) => {
       const preview = await lockOfferGraph(tx, offerId);
       if (preview.riderId !== riderId) {
@@ -107,7 +110,7 @@ export async function acceptRiderOffer(
         payload: { order_id: order.id, offer_id: offer.id, rider_id: riderId },
       });
       return { order_id: order.id, offer_id: offer.id, status: 'ASSIGNED' as const };
-    });
+    }, INTERACTIVE_TRANSACTION_OPTIONS);
   } catch (error: unknown) {
     rethrowMappedError(error, {
       operation: 'rider.offers.accept',
@@ -122,6 +125,7 @@ export async function rejectRiderOffer(
   offerId: string,
 ): Promise<{ offer_id: string; status: 'REJECTED' }> {
   try {
+    await assertActiveAccount(prisma, { userId: riderId, role: 'RIDER' });
     return await prisma.$transaction(async (tx) => {
       const preview = await lockOfferGraph(tx, offerId);
       if (preview.riderId !== riderId) {
@@ -155,7 +159,7 @@ export async function rejectRiderOffer(
         payload: { order_id: offer.orderId },
       });
       return { offer_id: offer.id, status: 'REJECTED' as const };
-    });
+    }, INTERACTIVE_TRANSACTION_OPTIONS);
   } catch (error: unknown) {
     rethrowMappedError(error, {
       operation: 'rider.offers.reject',

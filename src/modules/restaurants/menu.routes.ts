@@ -16,11 +16,11 @@ export function createMenuRouter(prisma: PrismaClient): Router {
       const restaurantId = restaurantIdSchema.parse(req.params.restaurantId);
       try {
         const restaurant = await prisma.restaurant.findUnique({
-          where: { userId: restaurantId },
-          select: { userId: true, isActive: true },
+          where: { userId: restaurantId, isActive: true, user: { isActive: true } },
+          select: { userId: true },
         });
 
-        if (!restaurant || !restaurant.isActive) {
+        if (!restaurant) {
           throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
         }
 

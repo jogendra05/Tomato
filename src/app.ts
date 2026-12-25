@@ -2,8 +2,10 @@ import express, { type Express } from 'express';
 import type { PrismaClient } from '@prisma/client';
 import helmet from 'helmet';
 import type { Redis } from 'ioredis';
-import { JSON_BODY_LIMIT } from './config/constants.js';
+import { JSON_BODY_LIMIT, RATE_LIMIT_WINDOW_MS } from './config/constants.js';
 import type { Env } from './config/env.js';
+import { openApiDocsHtml } from './docs/html.js';
+import { openApiDocument } from './docs/openapi.js';
 import { createEvalActorsRouter } from './modules/actors/eval-actors.routes.js';
 import { createOrderRouter } from './modules/orders/order.routes.js';
 import { createPaymentWebhookRouter } from './modules/payments/webhook.routes.js';
@@ -16,9 +18,13 @@ import { createTrackingHub, type TrackingHub } from './modules/tracking/hub.js';
 import { createTrackingRouter } from './modules/tracking/track.routes.js';
 import { errorHandler, notFoundHandler } from './shared/errors/error-handler.js';
 import { createHealthRouter, type HealthCheckers } from './shared/http/health.js';
-import { openApiDocsHtml, openApiDocument } from './shared/http/openapi.js';
+import { createRateLimiter } from './shared/http/rate-limit.js';
 import { captureRawBody } from './shared/http/raw-body.js';
-import { getRequestId, requestIdMiddleware } from './shared/http/request-context.js';
+import {
+  getCurrentCorrelationId,
+  getRequestId,
+  requestIdMiddleware,
+} from './shared/http/request-context.js';
 import { getLogger } from './shared/observability/logger.js';
 
 export type CreateAppOptions = {
@@ -36,11 +42,34 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.disable('x-powered-by');
   app.use(helmet());
   app.use(requestIdMiddleware);
+  if (options.env && options.prisma) {
+    if (options.env.TRUST_PROXY_HOPS > 0) {
+      app.set('trust proxy', options.env.TRUST_PROXY_HOPS);
+    }
+    // Runs before body parsing so rejected floods stay cheap.
+    app.use(
+      '/api/payments/webhook',
+      createRateLimiter({
+        limit: options.env.WEBHOOK_RATE_LIMIT_PER_MINUTE,
+        windowMs: RATE_LIMIT_WINDOW_MS,
+      }),
+    );
+    if (options.env.EVAL_ACTORS_ENABLED) {
+      app.use(
+        '/api/eval/actors',
+        createRateLimiter({
+          limit: options.env.EVAL_RATE_LIMIT_PER_MINUTE,
+          windowMs: RATE_LIMIT_WINDOW_MS,
+        }),
+      );
+    }
+  }
   app.use(express.json({ limit: JSON_BODY_LIMIT, verify: captureRawBody }));
   app.use((req, _res, next) => {
     getLogger().info(
       {
         request_id: getRequestId(req),
+        correlation_id: getCurrentCorrelationId(),
         method: req.method,
         path: req.path,
       },
@@ -54,7 +83,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.status(200).json(openApiDocument);
   });
   app.get('/docs', (_req, res) => {
-    res.status(200).type('html').send(openApiDocsHtml());
+    res.status(200).type('html').send(openApiDocsHtml(openApiDocument));
   });
 
   if (options.env && options.prisma) {

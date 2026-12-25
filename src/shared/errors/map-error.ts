@@ -14,6 +14,9 @@ const PRISMA_UNAVAILABLE_CODES = new Set([
   'P2028',
 ]);
 
+/** SQLSTATE class 08 (connection), 57P0x (server shutdown or restart) and 53300 (too many clients). */
+const UNAVAILABLE_SQLSTATE = /^(08[0-9A-Z]{3}|57P0[1-5]|53300)$/;
+
 const NETWORK_ERROR_CODES = new Set([
   'ECONNREFUSED',
   'ECONNRESET',
@@ -49,9 +52,27 @@ function isNetworkFailure(error: unknown): boolean {
   return /ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN/i.test(message);
 }
 
+/** Prisma reports a failed raw query as P2010 and keeps the PostgreSQL code in `meta`. */
+function readSqlState(error: unknown): string | undefined {
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2010') {
+    const code = error.meta?.code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  // Model queries that lose their connection surface only as text from the query engine.
+  if (error instanceof Prisma.PrismaClientUnknownRequestError) {
+    return /PostgresError \{ code: "([0-9A-Z]{5})"/.exec(error.message)?.[1];
+  }
+  return undefined;
+}
+
 export function isDependencyUnavailable(error: unknown): boolean {
   if (error instanceof Prisma.PrismaClientInitializationError) {
     return true;
+  }
+
+  const sqlState = readSqlState(error);
+  if (sqlState !== undefined) {
+    return UNAVAILABLE_SQLSTATE.test(sqlState);
   }
 
   if (error instanceof Prisma.PrismaClientKnownRequestError) {

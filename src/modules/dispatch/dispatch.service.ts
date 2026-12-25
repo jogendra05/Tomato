@@ -128,6 +128,7 @@ export async function handleDispatchRequested(options: {
         WHERE user_id = ${candidate.riderId}::uuid
           AND is_active = TRUE
           AND active_load < capacity
+          AND EXISTS (SELECT 1 FROM users WHERE users.id = riders.user_id AND users.is_active)
         RETURNING user_id
       `;
       if (reserved.length === 0) {

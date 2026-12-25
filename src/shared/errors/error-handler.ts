@@ -51,6 +51,30 @@ function isPayloadTooLargeError(error: unknown): boolean {
   );
 }
 
+/**
+ * Client errors raised by Express and its body parser before a handler runs. Matching their exact
+ * shape matters: other libraries also put a `status` on errors that are not the caller's fault.
+ */
+function frameworkClientErrorStatus(error: unknown): number | undefined {
+  if (!(error instanceof Error)) {
+    return undefined;
+  }
+  const candidate = error as { status?: unknown; statusCode?: unknown; expose?: unknown };
+  if (error instanceof URIError && candidate.status === 400) {
+    return 400;
+  }
+  if (
+    candidate.expose === true &&
+    typeof candidate.status === 'number' &&
+    candidate.status === candidate.statusCode &&
+    candidate.status >= 400 &&
+    candidate.status < 500
+  ) {
+    return candidate.status;
+  }
+  return undefined;
+}
+
 export function notFoundHandler(req: Request, res: Response): void {
   res
     .status(404)
@@ -98,6 +122,27 @@ export function errorHandler(err: unknown, req: Request, res: Response, next: Ne
       .json(
         toErrorBody('PAYLOAD_TOO_LARGE', 'Request body exceeds the allowed size.', [], requestId),
       );
+    return;
+  }
+
+  const clientErrorStatus = frameworkClientErrorStatus(err);
+  if (clientErrorStatus === 415) {
+    res
+      .status(415)
+      .json(
+        toErrorBody(
+          'UNSUPPORTED_MEDIA_TYPE',
+          'The request charset or content encoding is not supported.',
+          [],
+          requestId,
+        ),
+      );
+    return;
+  }
+  if (clientErrorStatus !== undefined) {
+    res
+      .status(clientErrorStatus)
+      .json(toErrorBody('BAD_REQUEST', 'The request could not be read.', [], requestId));
     return;
   }
 

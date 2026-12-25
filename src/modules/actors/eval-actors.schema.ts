@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { POSTGRES_INT4_MAX } from '../../shared/database/limits.js';
 
 export function createEvalActorsRequestSchema(maxActorsPerRequest: number) {
   const countSchema = z.number().int().nonnegative().max(maxActorsPerRequest);
@@ -14,7 +15,7 @@ export function createEvalActorsRequestSchema(maxActorsPerRequest: number) {
           lng: z.number().gte(-180).lte(180),
         })
         .strict(),
-      rider_capacity: z.number().int().positive(),
+      rider_capacity: z.number().int().positive().max(POSTGRES_INT4_MAX),
     })
     .strict();
 }

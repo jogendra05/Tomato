@@ -1,14 +1,18 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import type { Env } from '../../config/env.js';
+import { INTERACTIVE_TRANSACTION_OPTIONS } from '../../config/constants.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
+import { storableText } from '../../shared/validation/text.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
 import { z } from 'zod';
 
-const webhookSchema = z
+const SHA256_HEX_LENGTH = 64;
+
+export const webhookSchema = z
   .object({
-    id: z.string().min(1).max(200),
+    id: storableText(z.string().min(1).max(200)),
     type: z.literal('payment.succeeded'),
     data: z
       .object({
@@ -52,6 +56,11 @@ export function verifyWebhookSignature(options: {
   const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
   if (Math.abs(nowSeconds - timestamp) > options.toleranceSeconds) {
     throw new AppError(401, 'UNAUTHORIZED', 'Payment signature timestamp is outside tolerance.');
+  }
+
+  // Buffer.from(hex) silently drops a trailing nibble, so check the text length, not the bytes.
+  if (signature.length !== SHA256_HEX_LENGTH) {
+    throw new AppError(401, 'UNAUTHORIZED', 'Payment signature is invalid.');
   }
 
   const expected = createHmac('sha256', options.secret)
@@ -146,7 +155,7 @@ export async function processPaymentWebhook(
           payload: { order_id: order.id, amount: event.data.amount },
         });
       }
-    });
+    }, INTERACTIVE_TRANSACTION_OPTIONS);
   } catch (error: unknown) {
     rethrowMappedError(error, {
       operation: 'payment.webhook',

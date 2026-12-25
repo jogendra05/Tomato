@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { storableText } from '../../shared/validation/text.js';
 
 export const createOrderSchema = z
   .object({
@@ -16,7 +17,7 @@ export const createOrderSchema = z
       .max(50),
     delivery_address: z
       .object({
-        line1: z.string().trim().min(1).max(300),
+        line1: storableText(z.string().trim().min(1).max(300)),
         lat: z.number().gte(-90).lte(90),
         lng: z.number().gte(-180).lte(180),
       })
@@ -27,7 +28,7 @@ export const createOrderSchema = z
 export const updateOrderStatusSchema = z
   .object({
     status: z.enum(['ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED']),
-    reason: z.string().trim().min(1).max(500).optional(),
+    reason: storableText(z.string().trim().min(1).max(500)).optional(),
   })
   .strict();
 

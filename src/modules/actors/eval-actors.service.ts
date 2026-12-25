@@ -16,6 +16,12 @@ const DEMO_MENU_ITEMS = [
   { name: 'Demo Snack', pricePaise: 9900 },
 ] as const;
 
+// Well inside the default 5 km dispatch radius, so riders placed at `near` can serve every restaurant.
+const RESTAURANT_MAX_RADIUS_KM = 2;
+const SPIRAL_CAPACITY = 500;
+const GOLDEN_ANGLE_RADIANS = Math.PI * (3 - Math.sqrt(5));
+const KM_PER_DEGREE_LATITUDE = 111.32;
+
 const EVAL_ACTORS_TRANSACTION_TIMEOUT_MS = 15_000;
 const EVAL_ACTORS_TRANSACTION_MAX_WAIT_MS = 5_000;
 const CREATE_MANY_CHUNK_SIZE = 250;
@@ -24,9 +30,11 @@ export function restaurantCoordinate(
   near: { lat: number; lng: number },
   index: number,
 ): { lat: number; lng: number } {
-  const step = 0.001;
   const originLat = Math.min(REDIS_GEO_MAX_LATITUDE, Math.max(REDIS_GEO_MIN_LATITUDE, near.lat));
-  let lat = originLat + index * step;
+  // Golden-angle spiral: distinct points spread evenly inside a fixed radius for any batch size.
+  const radiusKm = RESTAURANT_MAX_RADIUS_KM * Math.sqrt(Math.min(1, index / SPIRAL_CAPACITY));
+  const angle = index * GOLDEN_ANGLE_RADIANS;
+  let lat = originLat + (radiusKm * Math.cos(angle)) / KM_PER_DEGREE_LATITUDE;
   if (lat > REDIS_GEO_MAX_LATITUDE) {
     lat = REDIS_GEO_MAX_LATITUDE - (lat - REDIS_GEO_MAX_LATITUDE);
   }
@@ -37,7 +45,11 @@ export function restaurantCoordinate(
 
   return {
     lat,
-    lng: wrapLongitude(near.lng + index * step),
+    lng: wrapLongitude(
+      near.lng +
+        (radiusKm * Math.sin(angle)) /
+          (KM_PER_DEGREE_LATITUDE * Math.cos((originLat * Math.PI) / 180)),
+    ),
   };
 }
 

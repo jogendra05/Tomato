@@ -7,6 +7,7 @@ export type OrderDto = {
   currency: string;
   payment_status: Order['paymentStatus'];
   dispatch_status: Order['dispatchStatus'];
+  refund_required: boolean;
   assigned_rider_id: string | null;
   eta_minutes: number | null;
   estimated_delivery_at: string | null;
@@ -29,6 +30,7 @@ export function toOrderDto(order: Order & { items: OrderItem[] }): OrderDto {
     currency: order.currency,
     payment_status: order.paymentStatus,
     dispatch_status: order.dispatchStatus,
+    refund_required: order.refundRequired,
     assigned_rider_id: order.assignedRiderId,
     eta_minutes: null,
     estimated_delivery_at: null,

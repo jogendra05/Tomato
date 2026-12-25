@@ -20,10 +20,10 @@ export async function updateRiderLocation(
 ): Promise<LocationAcceptedDto> {
   try {
     const rider = await prisma.rider.findUnique({
-      where: { userId: riderId },
-      select: { userId: true, isActive: true },
+      where: { userId: riderId, isActive: true, user: { isActive: true } },
+      select: { userId: true },
     });
-    if (!rider || !rider.isActive) {
+    if (!rider) {
       throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
     }
   } catch (error: unknown) {

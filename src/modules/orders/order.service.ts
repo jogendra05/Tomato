@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
-import { Prisma, type OrderStatus, type PrismaClient } from '@prisma/client';
+import { Prisma, type MenuItem, type OrderStatus, type PrismaClient } from '@prisma/client';
+import { INTERACTIVE_TRANSACTION_OPTIONS } from '../../config/constants.js';
+import { assertActiveAccount } from '../../shared/auth/account.js';
+import { POSTGRES_INT4_MAX } from '../../shared/database/limits.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import type { AuthPrincipal } from '../../shared/auth/types.js';
@@ -9,7 +12,7 @@ import { insertOrderEvent, insertOutboxEvent } from './outbox.js';
 import { decideTransition } from './state-machine.js';
 
 const orderInclude = { items: true } as const;
-export const POSTGRES_INT4_MAX = 2_147_483_647;
+export { POSTGRES_INT4_MAX };
 
 function assertPaiseFitsInt4(value: number): void {
   if (!Number.isInteger(value) || value < 0 || value > POSTGRES_INT4_MAX) {
@@ -40,6 +43,41 @@ async function loadOrderDto(prisma: PrismaClient | Prisma.TransactionClient, ord
   return toOrderDto(order);
 }
 
+type PricedItem = {
+  menuItemId: string;
+  nameSnapshot: string;
+  unitPricePaise: number;
+  quantity: number;
+  lineTotalPaise: number;
+};
+
+function priceItems(
+  requested: CreateOrderRequest['items'],
+  menuItems: MenuItem[],
+): { totalPaise: number; snapshots: PricedItem[] } {
+  const menuById = new Map(menuItems.map((item) => [item.id, item]));
+  let totalPaise = 0;
+  const snapshots = requested.map((item) => {
+    const menuItem = menuById.get(item.menu_item_id);
+    if (!menuItem || !menuItem.isAvailable) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'One or more menu items are unavailable.');
+    }
+    const lineTotal = menuItem.pricePaise * item.quantity;
+    assertPaiseFitsInt4(menuItem.pricePaise);
+    assertPaiseFitsInt4(lineTotal);
+    totalPaise += lineTotal;
+    assertPaiseFitsInt4(totalPaise);
+    return {
+      menuItemId: menuItem.id,
+      nameSnapshot: menuItem.name,
+      unitPricePaise: menuItem.pricePaise,
+      quantity: item.quantity,
+      lineTotalPaise: lineTotal,
+    };
+  });
+  return { totalPaise, snapshots };
+}
+
 export async function createOrder(
   prisma: PrismaClient,
   actor: AuthPrincipal,
@@ -49,55 +87,37 @@ export async function createOrder(
   const requestHash = hashRequest(request);
 
   try {
-    const existing = await prisma.idempotencyRecord.findUnique({
-      where: {
-        actorId_idempotencyKey: {
-          actorId: actor.userId,
-          idempotencyKey,
+    // Read before opening the transaction: a burst must not hold pooled connections while it reads.
+    const [, existing, restaurant] = await Promise.all([
+      assertActiveAccount(prisma, actor),
+      prisma.idempotencyRecord.findUnique({
+        where: {
+          actorId_idempotencyKey: {
+            actorId: actor.userId,
+            idempotencyKey,
+          },
         },
-      },
-    });
+      }),
+      prisma.restaurant.findUnique({
+        where: { userId: request.restaurant_id, isActive: true, user: { isActive: true } },
+        include: {
+          menuItems: { where: { id: { in: request.items.map((item) => item.menu_item_id) } } },
+        },
+      }),
+    ]);
     if (existing) {
       if (existing.requestHash !== requestHash) {
         throw new AppError(409, 'IDEMPOTENCY_KEY_REUSED', 'This Idempotency-Key was already used.');
       }
       return await loadOrderDto(prisma, existing.orderId);
     }
+    if (!restaurant) {
+      throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
+    }
 
-    const orderId = await prisma.$transaction(async (tx) => {
-      const restaurant = await tx.restaurant.findUnique({
-        where: { userId: request.restaurant_id },
-      });
-      if (!restaurant || !restaurant.isActive) {
-        throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
-      }
+    const { totalPaise, snapshots } = priceItems(request.items, restaurant.menuItems);
 
-      const menuItemIds = request.items.map((item) => item.menu_item_id);
-      const menuItems = await tx.menuItem.findMany({
-        where: { id: { in: menuItemIds }, restaurantId: restaurant.userId },
-      });
-      const menuById = new Map(menuItems.map((item) => [item.id, item]));
-
-      let totalPaise = 0;
-      const snapshots = request.items.map((item) => {
-        const menuItem = menuById.get(item.menu_item_id);
-        if (!menuItem || !menuItem.isAvailable) {
-          throw new AppError(422, 'VALIDATION_ERROR', 'One or more menu items are unavailable.');
-        }
-        const lineTotal = menuItem.pricePaise * item.quantity;
-        assertPaiseFitsInt4(menuItem.pricePaise);
-        assertPaiseFitsInt4(lineTotal);
-        totalPaise += lineTotal;
-        assertPaiseFitsInt4(totalPaise);
-        return {
-          menuItemId: menuItem.id,
-          nameSnapshot: menuItem.name,
-          unitPricePaise: menuItem.pricePaise,
-          quantity: item.quantity,
-          lineTotalPaise: lineTotal,
-        };
-      });
-
+    return await prisma.$transaction(async (tx) => {
       const order = await tx.order.create({
         data: {
           customerId: actor.userId,
@@ -110,17 +130,10 @@ export async function createOrder(
           deliveryLine1: request.delivery_address.line1,
           deliveryLat: request.delivery_address.lat,
           deliveryLng: request.delivery_address.lng,
-          items: { create: snapshots },
-          payment: {
-            create: {
-              status: 'PENDING',
-              amountPaise: totalPaise,
-              currency: 'INR',
-            },
-          },
         },
       });
 
+      // The unique key decides concurrent duplicates, so take it before the remaining writes.
       await tx.idempotencyRecord.create({
         data: {
           actorId: actor.userId,
@@ -130,10 +143,22 @@ export async function createOrder(
         },
       });
 
+      const items = await tx.orderItem.createManyAndReturn({
+        data: snapshots.map((snapshot) => ({ ...snapshot, orderId: order.id })),
+      });
+      await tx.payment.create({
+        data: {
+          orderId: order.id,
+          status: 'PENDING',
+          amountPaise: totalPaise,
+          currency: 'INR',
+        },
+      });
       await insertOrderEvent(tx, {
         orderId: order.id,
         eventType: 'order.created',
         payload: { status: 'PLACED', total: totalPaise },
+        sequence: 1,
       });
       await insertOutboxEvent(tx, {
         aggregateId: order.id,
@@ -141,10 +166,8 @@ export async function createOrder(
         payload: { order_id: order.id, status: 'PLACED', total: totalPaise },
       });
 
-      return order.id;
-    });
-
-    return await loadOrderDto(prisma, orderId);
+      return toOrderDto({ ...order, items });
+    }, INTERACTIVE_TRANSACTION_OPTIONS);
   } catch (error: unknown) {
     if (error instanceof AppError) {
       throw error;
@@ -223,6 +246,7 @@ export async function updateOrderStatus(
   request: UpdateOrderStatusRequest,
 ): Promise<OrderDto> {
   try {
+    await assertActiveAccount(prisma, actor);
     await prisma.$transaction(async (tx) => {
       const locked = await tx.$queryRaw<Array<{ id: string }>>`
         SELECT id FROM orders WHERE id = ${orderId}::uuid FOR UPDATE
@@ -258,7 +282,7 @@ export async function updateOrderStatus(
       }
 
       await applyForwardTransition(tx, order.id, decision.nextStatus);
-    });
+    }, INTERACTIVE_TRANSACTION_OPTIONS);
   } catch (error: unknown) {
     rethrowPersistenceFailure(error, 'order.update', 'Order update is temporarily unavailable.');
   }
@@ -377,6 +401,9 @@ async function cancelLockedOrder(
       status: 'CANCELLED',
       cancelledAt: new Date(),
       cancellationReason: reason,
+      // A cancelled order is no longer queued, waiting or assigned.
+      dispatchStatus: 'NOT_QUEUED',
+      nextDispatchAt: null,
       assignedRiderId: null,
       refundRequired: paymentStatus === 'SUCCEEDED',
     },
