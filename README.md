@@ -130,6 +130,41 @@ npm run outbox:redrive
 
 Add `--event-id <id>` to resend one event, or `--event-type <type>` to limit the selection. Consumers skip events they already handled, so repeating this is safe.
 
+## Orders that need an operator
+
+Two situations end the automatic handling of a paid order. The worker logs each with `"alert": true` and repeats a summary every `MAINTENANCE_INTERVAL_SECONDS`:
+
+- `RESTAURANT_TIMEOUT` — the restaurant did not accept within `RESTAURANT_ACCEPT_TIMEOUT_SECONDS` (default 300). The order is never dispatched and `refund_required` is `true`.
+- `DISPATCH_EXHAUSTED` — no rider after the first search and five retries (5, 15, 30, 60 and 120 seconds).
+
+```bash
+npm run order:redrive -- --list
+npm run order:redrive -- --order-id <id> --dry-run
+npm run order:redrive -- --order-id <id>
+```
+
+A redrive reopens the acceptance time or starts a new round of dispatch. The alternative is to cancel the order as an admin through `POST /api/orders/:id/status`. Refunds are made outside this system.
+
+## Database cleanup
+
+The worker removes old technical records every `CLEANUP_INTERVAL_SECONDS`: sent outbox events of finished orders after `OUTBOX_RETENTION_HOURS`, consumer records, and delay findings after `DELAY_ASSESSMENT_RETENTION_DAYS`. Orders, payments, offers and order events are never deleted. To see or run it by hand:
+
+```bash
+npm run db:cleanup -- --dry-run
+npm run db:cleanup
+```
+
+## Load simulation
+
+`npm run simulate` drives complete orders through the public API: payment, restaurant, riders and customer streams. Use it only against a disposable deployment with `EVAL_ACTORS_ENABLED=true`.
+
+```bash
+WEBHOOK_SECRET=<the API's value> npm run simulate -- --base-url http://127.0.0.1:3000
+WEBHOOK_SECRET=<the API's value> npm run simulate -- --orders 300 --duration 120
+```
+
+It prints a JSON report and exits with `1` if any order failed or did not finish, if it saw a duplicate assignment, a rider over capacity or a location after delivery, if customers never saw a rider location, if a request got a server error or no answer, or if tracking was slow. Run it with `--help` for all options.
+
 ## Docker Compose
 
 Compose starts `api`, `worker`, `redis`, and a single-node KRaft `kafka` broker. There is no `postgres` service.
@@ -142,7 +177,7 @@ Redis and Kafka stay on the private Compose network. Only the API HTTP port is p
 
 Kafka is configured with `KAFKA_LOG_DIRS=/var/lib/kafka/data` so broker logs persist on the `kafka-data` volume across container recreation. The Redis client reconnects automatically with a capped delay; after Redis returns, `GET /health/ready` can succeed without restarting the API.
 
-The API and worker containers still need `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, and `WEBHOOK_SECRET` from `.env` or the host environment.
+The API and worker containers still need `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, and `WEBHOOK_SECRET` from `.env` or the host environment. Set all other options in `.env`. `docker compose ps` shows the worker as healthy once its background jobs run.
 
 ## Tests
 
@@ -190,24 +225,24 @@ Prisma Postgres Free stops the database after 200,000 SQL statements in a month,
 | Activity                             | Statements                        |
 | ------------------------------------ | --------------------------------- |
 | Idle worker                          | about 2,500 a day, 74,000 a month |
-| One order, from creation to delivery | about 110 (API 78, worker 32)     |
+| One order, from creation to delivery | about 100 (API 84, worker 14)     |
 | One location ping                    | 1                                 |
 | 100 riders pinging every 5 seconds   | 72,000 an hour                    |
 
 Location pings therefore use up the free quota within hours. `RIDER_STATUS_CACHE_SECONDS=60` cuts them to one statement per rider and minute, but a deactivated rider can then keep sending pings for up to a minute. Raising `WORKER_IDLE_POLL_SECONDS` lowers idle use further.
 
-With the default 5 API connections, 300 orders in two minutes at a 20 ms database round trip are close to the limit: all were delivered in every local run, but on a busy machine requests queued for several seconds. At 40 ms some requests failed with `503`. Raise `API_DB_CONNECTION_LIMIT` within the limit of your database plan; at 40 ms, 10 connections were enough.
+Measured on one laptop (12 CPU threads) with a 20 ms database round trip: 300 orders in two minutes with the default 5 API connections, and 500 with 10, were all delivered, and customers saw 95% of the changes within 0.7 seconds. In an earlier measurement with a 40 ms round trip, 5 connections were too few for 300 orders (some requests failed with `503`) and 10 were enough. Raise `API_DB_CONNECTION_LIMIT` within the limit of your database plan.
 
 ## Current limitations
 
 - `GET /docs` is a static page, not an interactive Swagger UI. The machine-readable contract is `GET /openapi.json`.
 - A deactivated account can still read its own data until its token expires. A rider deactivated after pickup cannot complete the delivery until reactivated.
-- Rate limits are held in API memory, so they reset on restart and assume one API replica.
+- Rate limits and the limit on simultaneous model calls are held in API memory, so they reset on restart and assume one API replica.
 - `npm audit` reports four high findings in the Prisma CLI. The running API and worker do not load those packages.
-- Support answers use scoped tools and deterministic fallback when `AI_ENABLED=false`. Gemini is used only when `AI_ENABLED=true`, `AI_PROVIDER=gemini`, and `AI_API_KEY` is set. Live Gemini calls were not verified in this workspace because no API key was configured.
+- Gemini is used only when `AI_ENABLED=true`, `AI_PROVIDER=gemini`, `AI_API_KEY` and `AI_MODEL` are set. Live Gemini calls were not verified, because no API key was configured. The adapter follows the published API documentation and is tested against a local stand-in.
+- `GET /api/ops/delays` lists findings from support questions and from orders that need an operator. Other late orders are not recorded by themselves.
 - After a worker crash, Kafka may take about 20–30 seconds to expire the previous consumer before dispatch and tracking resume. The worker stays alive and retries join.
-- `scripts/simulate-load.ts` drives a bounded public-HTTP workload. Defaults are 12 orders and 8 riders; raise `--orders` and `--riders` for larger runs. Set `WEBHOOK_SECRET` to the API's value first, otherwise its payment webhooks are rejected with `401`.
-- SSE tracking uses `GET /api/orders/:id/track`. The stream starts with a `snapshot`, then `location`, `status`, and `eta` events, plus heartbeat comments. Reconnect always starts with a fresh snapshot.
+- SSE tracking starts with a `snapshot`, then `location`, `status`, and `eta` events, plus heartbeat comments. Reconnect always starts with a fresh snapshot; there is no replay by `Last-Event-ID`.
 - Rider location is stored in Redis only. A ping older than 60 seconds is stale for later dispatch eligibility. Latitudes outside the Redis GEO range are rejected with `422`.
 - `POST /api/eval/actors` and M3 order/payment routes require a migrated database. Integration tests need disposable infrastructure; see Tests above.
 - M5 publishes outbox rows to `tomato.domain-events.v1`. M6 consumes `dispatch.requested`. M7 consumes order status events and fans them out to SSE through Redis Pub/Sub. Integration tests that exercise Kafka use a host-reachable broker; application Compose still keeps Kafka on the private network.
