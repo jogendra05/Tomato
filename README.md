@@ -117,7 +117,18 @@ The API listens on `PORT` and currently serves:
 
 Money is integer paise. `19900` means ₹199.00.
 
-The worker validates configuration, logs startup, joins the dispatch and tracking consumers, then runs the outbox relay and offer-expiry loop until `SIGTERM` or `SIGINT`. Shutdown is idempotent: repeated signals do not double-disconnect Prisma, Redis, or Kafka. If Kafka is temporarily unreachable, the worker stays alive and retries. It creates its two topics before starting consumers, so a new broker needs no manual setup.
+The worker validates configuration, logs startup, starts offer expiry and maintenance, joins the dispatch and tracking consumers, then runs the outbox relay until `SIGTERM` or `SIGINT`. Shutdown is idempotent: repeated signals do not double-disconnect Prisma, Redis, or Kafka. If Kafka is temporarily unreachable, the worker stays alive and retries; offers still expire. It creates its two topics before starting consumers, so a new broker needs no manual setup.
+
+## Resend undelivered events
+
+The worker logs `Outbox has undelivered events` when events were dead-lettered. After fixing the cause:
+
+```bash
+npm run outbox:redrive -- --dry-run
+npm run outbox:redrive
+```
+
+Add `--event-id <id>` to resend one event, or `--event-type <type>` to limit the selection. Consumers skip events they already handled, so repeating this is safe.
 
 ## Docker Compose
 
@@ -171,6 +182,21 @@ Error responses use this shape:
 ```
 
 `GET /health/live` succeeds even if the database is down. `GET /health/ready` checks PostgreSQL, Redis, and Kafka and does not crash the process when a dependency is unavailable.
+
+## Database usage
+
+Prisma Postgres Free stops the database after 200,000 SQL statements in a month, and `BEGIN` and `COMMIT` count. Measured locally with default settings:
+
+| Activity                             | Statements                        |
+| ------------------------------------ | --------------------------------- |
+| Idle worker                          | about 2,500 a day, 74,000 a month |
+| One order, from creation to delivery | about 110 (API 78, worker 32)     |
+| One location ping                    | 1                                 |
+| 100 riders pinging every 5 seconds   | 72,000 an hour                    |
+
+Location pings therefore use up the free quota within hours. `RIDER_STATUS_CACHE_SECONDS=60` cuts them to one statement per rider and minute, but a deactivated rider can then keep sending pings for up to a minute. Raising `WORKER_IDLE_POLL_SECONDS` lowers idle use further.
+
+With the default 5 API connections, 300 orders in two minutes at a 20 ms database round trip are close to the limit: all were delivered in every local run, but on a busy machine requests queued for several seconds. At 40 ms some requests failed with `503`. Raise `API_DB_CONNECTION_LIMIT` within the limit of your database plan; at 40 ms, 10 connections were enough.
 
 ## Current limitations
 
