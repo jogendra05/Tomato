@@ -1,12 +1,16 @@
+import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import { loadEnv, EnvValidationError } from './config/env.js';
 import { disconnectKafka, getKafkaAdapter } from './infrastructure/kafka/client.js';
 import { ensureDomainTopics } from './infrastructure/kafka/topics.js';
+import { subscribeWorkerWake } from './infrastructure/outbox/wake.js';
 import { connectRedis, disconnectRedis, getRedisClient } from './infrastructure/redis/client.js';
 import { disconnectPrisma, getPrismaClient } from './shared/database/prisma.js';
 import { createLogger, setLogger } from './shared/observability/logger.js';
 import { registerShutdownHooks } from './shared/process/shutdown.js';
 import { startDispatchConsumer } from './workers/dispatch.worker.js';
-import { startOfferExpiryLoop } from './workers/offer-expiry.worker.js';
+import { startMaintenance } from './workers/maintenance.worker.js';
+import { startOfferExpiryLoop, type OfferExpiryHandle } from './workers/offer-expiry.worker.js';
 import { startOutboxRelay, type OutboxRelayHandle } from './workers/outbox-relay.worker.js';
 import { startTrackingRelay } from './workers/tracking-relay.worker.js';
 
@@ -29,27 +33,27 @@ async function main(): Promise<void> {
 
   const handles: {
     relay?: OutboxRelayHandle;
-    expiry?: { stop: () => Promise<void> };
-    dispatchStop?: () => Promise<void>;
-    trackingStop?: () => Promise<void>;
+    expiry?: OfferExpiryHandle;
+    dispatch?: { stop: () => Promise<void> };
+    tracking?: { stop: () => Promise<void> };
+    maintenance?: { stop: () => Promise<void> };
+    wake?: { stop: () => Promise<void> };
   } = {};
+  let stopping = false;
 
   registerShutdownHooks({
     processName: 'worker',
     hooks: [
       async () => {
-        if (handles.relay) {
-          await handles.relay.stop();
-        }
-        if (handles.expiry) {
-          await handles.expiry.stop();
-        }
-        if (handles.dispatchStop) {
-          await handles.dispatchStop();
-        }
-        if (handles.trackingStop) {
-          await handles.trackingStop();
-        }
+        stopping = true;
+        await handles.wake?.stop();
+        await handles.relay?.stop();
+        await Promise.all([
+          handles.expiry?.stop(),
+          handles.maintenance?.stop(),
+          handles.dispatch?.stop(),
+          handles.tracking?.stop(),
+        ]);
       },
       disconnectKafka,
       disconnectRedis,
@@ -65,66 +69,76 @@ async function main(): Promise<void> {
     logger.error({ err: error }, 'Worker Redis connect failed; dispatch will retry');
   }
 
+  // These need only PostgreSQL and Redis, so they must not wait for Kafka.
+  handles.expiry = startOfferExpiryLoop({
+    prisma,
+    redis,
+    env,
+    onCleared: () => handles.relay?.wake(),
+  });
+  handles.maintenance = startMaintenance({ prisma, redis, env });
+  handles.wake = subscribeWorkerWake(redis, () => handles.relay?.wake());
+
+  /** Tries until it works. Returns undefined only when the process is stopping. */
+  const untilStarted = async <T>(what: string, start: () => Promise<T>): Promise<T | undefined> => {
+    while (!stopping) {
+      try {
+        return await start();
+      } catch (error: unknown) {
+        logger.error({ err: error }, `${what} failed; retrying`);
+        await new Promise((resolve) => {
+          setTimeout(resolve, 1000);
+        });
+      }
+    }
+    return undefined;
+  };
+
   // Consumers cannot subscribe to a topic that does not exist, and the broker does not
   // auto-create topics, so a new broker must be bootstrapped before any consumer starts.
-  let topicsReady = false;
-  while (!topicsReady) {
-    try {
-      await ensureDomainTopics({
-        kafka: kafka.kafka,
-        partitions: env.KAFKA_NUM_PARTITIONS,
-        retentionMs: env.KAFKA_RETENTION_MS,
-        retentionBytes: env.KAFKA_RETENTION_BYTES,
-      });
-      topicsReady = true;
-    } catch (error: unknown) {
-      logger.error({ err: error }, 'Kafka topic bootstrap failed; retrying');
-      await new Promise((resolve) => {
-        setTimeout(resolve, 1000);
-      });
-    }
-  }
-
-  while (!handles.dispatchStop || !handles.trackingStop) {
-    if (!handles.dispatchStop) {
-      try {
-        const dispatch = await startDispatchConsumer({
-          prisma,
-          redis,
-          kafka: kafka.kafka,
-          env,
-        });
-        handles.dispatchStop = dispatch.stop;
-      } catch (error: unknown) {
-        logger.error({ err: error }, 'Dispatch consumer failed to start; retrying');
-      }
-    }
-    if (!handles.trackingStop) {
-      try {
-        const tracking = await startTrackingRelay({
-          prisma,
-          redis,
-          kafka: kafka.kafka,
-        });
-        handles.trackingStop = tracking.stop;
-      } catch (error: unknown) {
-        logger.error({ err: error }, 'Tracking consumer failed to start; retrying');
-      }
-    }
-    if (!handles.dispatchStop || !handles.trackingStop) {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 1000);
-      });
-    }
+  await untilStarted('Kafka topic bootstrap', () =>
+    ensureDomainTopics({
+      kafka: kafka.kafka,
+      partitions: env.KAFKA_NUM_PARTITIONS,
+      retentionMs: env.KAFKA_RETENTION_MS,
+      retentionBytes: env.KAFKA_RETENTION_BYTES,
+    }),
+  );
+  const startDispatch = untilStarted('Dispatch consumer', () =>
+    startDispatchConsumer({
+      prisma,
+      redis,
+      kafka: kafka.kafka,
+      env,
+      onDispatched: () => {
+        handles.relay?.wake();
+        handles.expiry?.wake();
+      },
+    }),
+  );
+  const startTracking = untilStarted('Tracking consumer', () =>
+    startTrackingRelay({ prisma, redis, kafka: kafka.kafka }),
+  );
+  // Each is registered as soon as it runs, so shutdown can stop it while the other still joins.
+  await Promise.all([
+    startDispatch.then((handle) => {
+      handles.dispatch = handle;
+    }),
+    startTracking.then((handle) => {
+      handles.tracking = handle;
+    }),
+  ]);
+  if (stopping) {
+    return;
   }
 
   handles.relay = startOutboxRelay({
     prisma,
     kafka: kafka.kafka,
     env,
-    workerId: `worker-${process.pid}`,
+    // A PID alone repeats: every container's first process has the same one.
+    workerId: `worker-${hostname()}-${process.pid}-${randomUUID()}`,
   });
-  handles.expiry = startOfferExpiryLoop({ prisma, redis, env });
   logger.info('Outbox relay, dispatch, and tracking are active');
 }
 

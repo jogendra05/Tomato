@@ -14,10 +14,16 @@ local channel = KEYS[4]
 local riderId = ARGV[1]
 local lat = ARGV[2]
 local lng = ARGV[3]
-local sequence = tonumber(ARGV[4])
+local sequence = ARGV[4]
 
+-- Lua numbers print only 14 digits, so sequences stay decimal strings: longer is larger, and
+-- equal lengths compare digit by digit.
 local stored = redis.call('HGET', locationKey, 'sequence')
-if stored ~= false and tonumber(stored) >= sequence then
+if stored and not string.match(stored, '^%d+$') then
+  -- Earlier versions stored large sequences in rounded form, such as 1.7981884392891e+15.
+  stored = string.format('%.0f', tonumber(stored) or 0)
+end
+if stored and (#stored > #sequence or (#stored == #sequence and stored >= sequence)) then
   return {0, 0}
 end
 
@@ -26,15 +32,15 @@ local nowMs = (tonumber(time[1]) * 1000) + math.floor(tonumber(time[2]) / 1000)
 
 redis.call('GEOADD', geoKey, lng, lat, riderId)
 redis.call('ZADD', lastSeenKey, nowMs, riderId)
-redis.call('HSET', locationKey, 'lat', lat, 'lng', lng, 'sequence', tostring(sequence), 'received_at_ms', tostring(nowMs))
+redis.call('HSET', locationKey, 'lat', lat, 'lng', lng, 'sequence', sequence, 'received_at_ms', string.format('%.0f', nowMs))
 
 local payload = cjson.encode({
   rider_id = riderId,
   lat = tonumber(lat),
   lng = tonumber(lng),
-  sequence = sequence,
   received_at_ms = nowMs
 })
+payload = string.sub(payload, 1, -2) .. ',"sequence":' .. sequence .. '}'
 redis.call('PUBLISH', channel, payload)
 
 return {1, nowMs}

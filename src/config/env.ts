@@ -67,11 +67,19 @@ export const envSchema = z
     DISPATCH_RETRY_MAX_SECONDS: positiveInt.default(60),
     DISPATCH_RIDER_COOLDOWN_SECONDS: positiveInt.default(180),
     DISPATCH_MAX_RAPID_ATTEMPTS: positiveInt.default(8),
+    // Orders dispatched at once. Each holds one worker database connection while it reserves.
+    DISPATCH_CONCURRENCY: positiveInt.default(2),
     OFFER_EXPIRY_POLL_MS: positiveInt.default(1500),
     OUTBOX_POLL_MS: positiveInt.default(500),
     OUTBOX_BATCH_SIZE: positiveInt.default(25),
     OUTBOX_LEASE_SECONDS: positiveInt.default(30),
     OUTBOX_MAX_ATTEMPTS: positiveInt.default(10),
+    // Fallback database poll when no wake-up arrives.
+    WORKER_IDLE_POLL_SECONDS: positiveInt.default(120),
+    MAINTENANCE_INTERVAL_SECONDS: positiveInt.default(900),
+    // How long a ping may rely on an earlier account check. 0 checks PostgreSQL on every ping. A
+    // deactivated rider can keep sending pings for this long, but never receives offers.
+    RIDER_STATUS_CACHE_SECONDS: nonNegativeInt.default(0),
 
     ETA_AVG_SPEED_KMPH: positiveNumber.default(20),
     ETA_ROAD_FACTOR: positiveNumber.default(1.3),

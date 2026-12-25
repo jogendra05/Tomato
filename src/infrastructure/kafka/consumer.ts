@@ -1,15 +1,26 @@
-import type { Consumer, Kafka } from 'kafkajs';
+import type { Consumer, EachMessagePayload, Kafka } from 'kafkajs';
+import { isDependencyUnavailable } from '../../shared/errors/map-error.js';
+import { InvalidMessageError } from '../../shared/kafka/domain-event.js';
+import { DOMAIN_EVENTS_DLQ_TOPIC } from '../../shared/kafka/topics.js';
 import { getLogger } from '../../shared/observability/logger.js';
+import { publishKafkaMessages } from './producer.js';
 
 // KafkaJS default rebalanceTimeout is 60s. Join must outlast a crash rebalance.
 const GROUP_JOIN_TIMEOUT_MS = 70_000;
 const RESTART_DELAY_MS = 1000;
 const STOP_DURING_RESTART_MS = 2000;
+const MAX_MESSAGE_ATTEMPTS = 3;
+const MESSAGE_RETRY_DELAY_MS = 200;
+const OUTAGE_RETRY_BASE_MS = 1000;
+/** Well below the 30s session timeout, because a heartbeat is sent after every wait. */
+const OUTAGE_RETRY_MAX_MS = 5000;
 
 type ConsumerOptions = {
   kafka: Kafka;
   groupId: string;
   topic: string;
+  /** Partitions handled at once. Messages of one partition always stay in order. */
+  concurrency?: number;
   onMessage: (value: string) => Promise<void>;
 };
 
@@ -18,6 +29,101 @@ async function disconnectQuietly(consumer: Consumer): Promise<void> {
     await consumer.disconnect();
   } catch (error: unknown) {
     getLogger().warn({ err: error }, 'Kafka consumer disconnect failed');
+  }
+}
+
+async function wait(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  await new Promise<void>((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish);
+  });
+  signal.throwIfAborted();
+}
+
+/** For logs only: finds the trace of a message that may be malformed. */
+function readTraceIds(value: string): { event_id?: string; correlation_id?: string } {
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown> | null;
+    const read = (field: string): string | undefined =>
+      typeof parsed?.[field] === 'string' ? parsed[field].slice(0, 64) : undefined;
+    return { event_id: read('event_id'), correlation_id: read('correlation_id') };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Returns when the message may be committed: it was handled, or it was moved to the dead-letter
+ * topic because it can never be handled. While a dependency is down it waits, because giving up
+ * would lose the message; the heartbeat keeps the consumer in its group meanwhile.
+ */
+async function processMessage(
+  options: ConsumerOptions,
+  { topic, partition, message, heartbeat }: EachMessagePayload,
+  signal: AbortSignal,
+): Promise<void> {
+  const position = { group_id: options.groupId, topic, partition, offset: message.offset };
+  const value = message.value?.toString('utf8');
+  if (!value) {
+    getLogger().warn(position, 'Kafka message has no value; skipped');
+    return;
+  }
+
+  let failures = 0;
+  let outages = 0;
+  for (;;) {
+    try {
+      await options.onMessage(value);
+      return;
+    } catch (error: unknown) {
+      const context = { err: error, ...position, ...readTraceIds(value) };
+      const invalid = error instanceof InvalidMessageError;
+      if (!invalid && isDependencyUnavailable(error)) {
+        outages += 1;
+        const delayMs = Math.min(OUTAGE_RETRY_MAX_MS, OUTAGE_RETRY_BASE_MS * 2 ** (outages - 1));
+        getLogger().error(
+          { ...context, outages, retry_in_ms: delayMs },
+          'Kafka message waits for an unavailable dependency',
+        );
+        await wait(delayMs, signal);
+        await heartbeat();
+        continue;
+      }
+
+      failures += 1;
+      if (!invalid && failures < MAX_MESSAGE_ATTEMPTS) {
+        getLogger().warn({ ...context, failures }, 'Kafka message failed; retrying');
+        await wait(MESSAGE_RETRY_DELAY_MS * failures, signal);
+        continue;
+      }
+
+      // If this fails too, the offset is not committed and the message is delivered again.
+      await publishKafkaMessages({
+        kafka: options.kafka,
+        topic: DOMAIN_EVENTS_DLQ_TOPIC,
+        messages: [
+          {
+            key: message.key?.toString('utf8') ?? null,
+            value,
+            headers: {
+              'x-consumer-group': options.groupId,
+              'x-original-topic': topic,
+              'x-original-partition': String(partition),
+              'x-original-offset': message.offset,
+              'x-error': error instanceof Error ? error.name : 'UnknownError',
+            },
+          },
+        ],
+      });
+      getLogger().error({ ...context, failures }, 'Kafka message moved to the dead-letter topic');
+      return;
+    }
   }
 }
 
@@ -69,11 +175,10 @@ async function joinGroup(
     signal.throwIfAborted();
     await consumer.run({
       autoCommit: false,
-      eachMessage: async ({ topic, partition, message }) => {
-        const value = message.value?.toString('utf8');
-        if (value) {
-          await options.onMessage(value);
-        }
+      partitionsConsumedConcurrently: options.concurrency ?? 1,
+      eachMessage: async (payload) => {
+        const { topic, partition, message } = payload;
+        await processMessage(options, payload, signal);
         await consumer.commitOffsets([
           { topic, partition, offset: (BigInt(message.offset) + 1n).toString() },
         ]);

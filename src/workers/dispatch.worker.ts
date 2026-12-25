@@ -3,84 +3,65 @@ import type { Redis } from 'ioredis';
 import type { Kafka } from 'kafkajs';
 import type { Env } from '../config/env.js';
 import { startKafkaConsumer } from '../infrastructure/kafka/consumer.js';
-import { recordConsumerEvent } from '../infrastructure/outbox/inbox.js';
-import { handleDispatchRequested } from '../modules/dispatch/dispatch.service.js';
-import { parseEventEnvelope } from '../shared/kafka/event-envelope.js';
+import {
+  deferDispatch,
+  DISPATCH_CONSUMER_NAME,
+  handleDispatchRequested,
+} from '../modules/dispatch/dispatch.service.js';
+import { runWithEventContext } from '../shared/http/request-context.js';
+import { parseDomainEvent } from '../shared/kafka/domain-event.js';
 import { DOMAIN_EVENTS_TOPIC } from '../shared/kafka/topics.js';
 import { getLogger } from '../shared/observability/logger.js';
 
-export const DISPATCH_CONSUMER_NAME = 'tomato-dispatch';
-
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-function readDispatchOrderId(payloadOrderId: unknown, aggregateId: string): string | null {
-  if (typeof payloadOrderId === 'string' && UUID_PATTERN.test(payloadOrderId)) {
-    return payloadOrderId;
-  }
-  if (UUID_PATTERN.test(aggregateId)) {
-    return aggregateId;
-  }
-  return null;
-}
+export { DISPATCH_CONSUMER_NAME };
 
 export async function startDispatchConsumer(options: {
   prisma: PrismaClient;
   redis: Redis;
   kafka: Kafka;
   env: Env;
+  /** Called after each handled request: it may have written an offer or a delayed retry. */
+  onDispatched?: () => void;
 }): Promise<{ stop: () => Promise<void> }> {
   return await startKafkaConsumer({
     kafka: options.kafka,
     groupId: DISPATCH_CONSUMER_NAME,
     topic: DOMAIN_EVENTS_TOPIC,
+    concurrency: options.env.DISPATCH_CONCURRENCY,
     onMessage: async (value) => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(value) as unknown;
-      } catch (error: unknown) {
-        getLogger().error({ err: error }, 'Dispatch consumer received invalid JSON');
-        return;
-      }
-
-      let envelope;
-      try {
-        envelope = parseEventEnvelope(parsed);
-      } catch (error: unknown) {
-        getLogger().error({ err: error }, 'Dispatch consumer received an invalid event envelope');
-        return;
-      }
+      const { envelope, orderId } = parseDomainEvent(value);
       if (envelope.event_type !== 'dispatch.requested') {
         return;
       }
 
-      const orderId = readDispatchOrderId(envelope.payload.order_id, envelope.aggregate_id);
-      if (!orderId) {
-        getLogger().error(
-          { event_id: envelope.event_id },
-          'Dispatch consumer received a dispatch.requested event without a valid order id',
-        );
-        return;
-      }
-
-      const existing = await options.prisma.consumerInbox.findUnique({
-        where: {
-          consumerName_eventId: {
-            consumerName: DISPATCH_CONSUMER_NAME,
-            eventId: envelope.event_id,
-          },
-        },
-      });
-      if (existing) {
-        return;
-      }
-
-      await handleDispatchRequested({
+      const request = {
         prisma: options.prisma,
         redis: options.redis,
         env: options.env,
         orderId,
-      });
-      await recordConsumerEvent(options.prisma, DISPATCH_CONSUMER_NAME, envelope.event_id);
+        eventId: envelope.event_id,
+      };
+      await runWithEventContext(
+        { correlationId: envelope.correlation_id, causationId: envelope.event_id },
+        async () => {
+          try {
+            await handleDispatchRequested(request);
+          } catch (error: unknown) {
+            getLogger().error(
+              { err: error, order_id: orderId, event_id: envelope.event_id },
+              'Dispatch attempt failed; will retry later',
+            );
+            try {
+              // A durable retry frees the partition, so one bad order cannot hold up the others.
+              await deferDispatch({ ...request, countAttempt: true });
+            } catch (deferError: unknown) {
+              getLogger().error({ err: deferError, order_id: orderId }, 'Dispatch retry not saved');
+              throw error;
+            }
+          }
+        },
+      );
+      options.onDispatched?.();
     },
   });
 }

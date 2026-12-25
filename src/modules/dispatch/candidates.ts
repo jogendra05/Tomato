@@ -1,27 +1,22 @@
-import type { PrismaClient } from '@prisma/client';
 import type { Redis } from 'ioredis';
-import { RIDER_GEO_KEY } from '../../infrastructure/redis/location-keys.js';
-import { readRiderLastSeenMs } from '../../infrastructure/redis/location-update.js';
 import { connectRedis } from '../../infrastructure/redis/client.js';
+import { RIDER_GEO_KEY } from '../../infrastructure/redis/location-keys.js';
+import { readRiderPresence } from '../../infrastructure/redis/rider-presence.js';
 import { isRiderLocationFresh } from '../riders/freshness.js';
 
-export type NearbyCandidate = {
-  riderId: string;
-  distanceKm: number;
-};
+/** Bounds one dispatch. Far above the riders expected within one restaurant's radius. */
+const MAX_CANDIDATES = 1000;
 
+/** Riders with a fresh location inside the radius, nearest first. PostgreSQL decides who is free. */
 export async function findNearbyFreshRiders(options: {
   redis: Redis;
-  prisma: PrismaClient;
-  orderId: string;
   restaurantLat: number;
   restaurantLng: number;
   radiusKm: number;
   offlineSeconds: number;
-  cooldownSeconds: number;
-}): Promise<NearbyCandidate[]> {
+}): Promise<string[]> {
   await connectRedis(options.redis);
-  const raw = await options.redis.geosearch(
+  const nearby = (await options.redis.geosearch(
     RIDER_GEO_KEY,
     'FROMLONLAT',
     options.restaurantLng,
@@ -30,41 +25,19 @@ export async function findNearbyFreshRiders(options: {
     options.radiusKm,
     'km',
     'ASC',
-    'WITHDIST',
-  );
-
-  const nowMs = Date.now();
-  const nearby: NearbyCandidate[] = [];
-  if (!Array.isArray(raw)) {
-    return nearby;
-  }
-
-  for (const entry of raw) {
-    if (!Array.isArray(entry) || entry.length < 2) {
-      continue;
-    }
-    const riderId = String(entry[0]);
-    const distanceKm = Number(entry[1]);
-    if (!riderId || !Number.isFinite(distanceKm)) {
-      continue;
-    }
-    const lastSeenMs = await readRiderLastSeenMs(options.redis, riderId);
-    if (lastSeenMs === null || !isRiderLocationFresh(lastSeenMs, nowMs, options.offlineSeconds)) {
-      continue;
-    }
-    nearby.push({ riderId, distanceKm });
-  }
-
+    'COUNT',
+    MAX_CANDIDATES,
+  )) as string[];
   if (nearby.length === 0) {
     return [];
   }
 
-  const cooldown = await options.prisma.$queryRaw<Array<{ rider_id: string }>>`
-    SELECT DISTINCT rider_id
-    FROM offers
-    WHERE order_id = ${options.orderId}::uuid
-      AND created_at > NOW() - (${options.cooldownSeconds} * INTERVAL '1 second')
-  `;
-  const cooled = new Set(cooldown.map((row) => row.rider_id));
-  return nearby.filter((candidate) => !cooled.has(candidate.riderId));
+  const presence = await readRiderPresence(options.redis, nearby);
+  return nearby.filter((riderId) => {
+    const lastSeenMs = presence.lastSeenMs.get(riderId);
+    return (
+      lastSeenMs !== undefined &&
+      isRiderLocationFresh(lastSeenMs, presence.nowMs, options.offlineSeconds)
+    );
+  });
 }

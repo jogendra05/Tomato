@@ -1,5 +1,13 @@
 import { createHash } from 'node:crypto';
-import { Prisma, type MenuItem, type OrderStatus, type PrismaClient } from '@prisma/client';
+import {
+  Prisma,
+  type MenuItem,
+  type Offer,
+  type Order,
+  type OrderStatus,
+  type PrismaClient,
+} from '@prisma/client';
+import { withTransactionRetry } from '../../shared/database/transaction-retry.js';
 import { INTERACTIVE_TRANSACTION_OPTIONS } from '../../config/constants.js';
 import { assertActiveAccount } from '../../shared/auth/account.js';
 import { POSTGRES_INT4_MAX } from '../../shared/database/limits.js';
@@ -10,6 +18,12 @@ import { toOrderDto, type OrderDto } from './order.dto.js';
 import type { CreateOrderRequest, UpdateOrderStatusRequest } from './order.schema.js';
 import { insertOrderEvent, insertOutboxEvent } from './outbox.js';
 import { decideTransition } from './state-machine.js';
+
+type LockedOrder = Pick<
+  Order,
+  'id' | 'status' | 'paymentStatus' | 'customerId' | 'restaurantId' | 'assignedRiderId'
+>;
+type ActiveOffer = Pick<Offer, 'id' | 'riderId' | 'status' | 'reservationReleasedAt'>;
 
 const orderInclude = { items: true } as const;
 export { POSTGRES_INT4_MAX };
@@ -158,7 +172,6 @@ export async function createOrder(
         orderId: order.id,
         eventType: 'order.created',
         payload: { status: 'PLACED', total: totalPaise },
-        sequence: 1,
       });
       await insertOutboxEvent(tx, {
         aggregateId: order.id,
@@ -247,42 +260,41 @@ export async function updateOrderStatus(
 ): Promise<OrderDto> {
   try {
     await assertActiveAccount(prisma, actor);
-    await prisma.$transaction(async (tx) => {
-      const locked = await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT id FROM orders WHERE id = ${orderId}::uuid FOR UPDATE
-      `;
-      if (locked.length === 0) {
-        throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
-      }
+    await withTransactionRetry('order.update', () =>
+      prisma.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw<LockedOrder[]>`
+          SELECT id, status::text AS status, payment_status::text AS "paymentStatus",
+            customer_id AS "customerId", restaurant_id AS "restaurantId",
+            assigned_rider_id AS "assignedRiderId"
+          FROM orders WHERE id = ${orderId}::uuid FOR UPDATE
+        `;
+        const order = locked[0];
+        if (!order) {
+          throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
+        }
 
-      const order = await tx.order.findUniqueOrThrow({ where: { id: orderId } });
-      const decision = decideTransition({
-        order: {
-          status: order.status,
-          paymentStatus: order.paymentStatus,
-          customerId: order.customerId,
-          restaurantId: order.restaurantId,
-          assignedRiderId: order.assignedRiderId,
-        },
-        actor: { userId: actor.userId, role: actor.role },
-        nextStatus: request.status,
-        reason: request.reason,
-      });
+        const decision = decideTransition({
+          order,
+          actor: { userId: actor.userId, role: actor.role },
+          nextStatus: request.status,
+          reason: request.reason,
+        });
 
-      if (decision.kind === 'reject') {
-        throw new AppError(decision.statusCode, decision.code, decision.message);
-      }
-      if (decision.kind === 'noop') {
-        return;
-      }
+        if (decision.kind === 'reject') {
+          throw new AppError(decision.statusCode, decision.code, decision.message);
+        }
+        if (decision.kind === 'noop') {
+          return;
+        }
 
-      if (decision.nextStatus === 'CANCELLED') {
-        await cancelLockedOrder(tx, order.id, request.reason ?? null, order.paymentStatus);
-        return;
-      }
+        if (decision.nextStatus === 'CANCELLED') {
+          await cancelLockedOrder(tx, order, request.reason ?? null);
+          return;
+        }
 
-      await applyForwardTransition(tx, order.id, decision.nextStatus);
-    }, INTERACTIVE_TRANSACTION_OPTIONS);
+        await applyForwardTransition(tx, order, decision.nextStatus);
+      }, INTERACTIVE_TRANSACTION_OPTIONS),
+    );
   } catch (error: unknown) {
     rethrowPersistenceFailure(error, 'order.update', 'Order update is temporarily unavailable.');
   }
@@ -300,14 +312,16 @@ export async function updateOrderStatus(
 
 async function applyForwardTransition(
   tx: Prisma.TransactionClient,
-  orderId: string,
+  order: LockedOrder,
   nextStatus: OrderStatus,
 ): Promise<void> {
+  const orderId = order.id;
   const now = new Date();
+  let assignment: ActiveOffer | null = null;
 
   if (nextStatus === 'PICKED_UP' || nextStatus === 'DELIVERED') {
-    await lockAssignment(tx, orderId);
-    await assertAcceptedOffer(tx, orderId);
+    assignment = await lockAssignment(tx, order);
+    assertAcceptedOffer(order, assignment);
   }
 
   if (nextStatus === 'ACCEPTED') {
@@ -373,7 +387,7 @@ async function applyForwardTransition(
     where: { id: orderId },
     data: { status: 'DELIVERED', deliveredAt: now },
   });
-  await releaseAssignment(tx, orderId, 'COMPLETED');
+  await releaseAssignment(tx, assignment, 'COMPLETED');
   await insertOrderEvent(tx, {
     orderId,
     eventType: 'order.delivered',
@@ -388,12 +402,11 @@ async function applyForwardTransition(
 
 async function cancelLockedOrder(
   tx: Prisma.TransactionClient,
-  orderId: string,
+  order: LockedOrder,
   reason: string | null,
-  paymentStatus: 'PENDING' | 'SUCCEEDED',
 ): Promise<void> {
-  await lockAssignment(tx, orderId);
-  await releaseAssignment(tx, orderId, 'CANCELLED');
+  const orderId = order.id;
+  await releaseAssignment(tx, await lockAssignment(tx, order), 'CANCELLED');
 
   await tx.order.update({
     where: { id: orderId },
@@ -405,7 +418,7 @@ async function cancelLockedOrder(
       dispatchStatus: 'NOT_QUEUED',
       nextDispatchAt: null,
       assignedRiderId: null,
-      refundRequired: paymentStatus === 'SUCCEEDED',
+      refundRequired: order.paymentStatus === 'SUCCEEDED',
     },
   });
   await insertOrderEvent(tx, {
@@ -420,27 +433,12 @@ async function cancelLockedOrder(
   });
 }
 
-async function assertAcceptedOffer(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
-  const order = await tx.order.findUniqueOrThrow({
-    where: { id: orderId },
-    select: { assignedRiderId: true },
-  });
-  if (!order.assignedRiderId) {
-    throw new AppError(
-      409,
-      'INVALID_ORDER_TRANSITION',
-      'The order cannot move until a rider has accepted the offer.',
-    );
-  }
-  const acceptedOffer = await tx.offer.findFirst({
-    where: {
-      orderId,
-      status: 'ACCEPTED',
-      riderId: order.assignedRiderId,
-    },
-    select: { id: true },
-  });
-  if (!acceptedOffer) {
+function assertAcceptedOffer(order: LockedOrder, offer: ActiveOffer | null): void {
+  if (
+    !order.assignedRiderId ||
+    offer?.status !== 'ACCEPTED' ||
+    offer.riderId !== order.assignedRiderId
+  ) {
     throw new AppError(
       409,
       'INVALID_ORDER_TRANSITION',
@@ -449,14 +447,17 @@ async function assertAcceptedOffer(tx: Prisma.TransactionClient, orderId: string
   }
 }
 
-async function lockAssignment(tx: Prisma.TransactionClient, orderId: string): Promise<void> {
-  const order = await tx.order.findUniqueOrThrow({
-    where: { id: orderId },
-    select: { assignedRiderId: true },
-  });
+/**
+ * Locks Rider, then Offer; the caller already holds the order lock. Every change to an offer takes
+ * the order lock first, so the offer read here cannot change before the transaction ends.
+ */
+async function lockAssignment(
+  tx: Prisma.TransactionClient,
+  order: LockedOrder,
+): Promise<ActiveOffer | null> {
   const activeOffer = await tx.offer.findFirst({
-    where: { orderId, status: { in: ['PENDING', 'ACCEPTED'] } },
-    select: { id: true, riderId: true },
+    where: { orderId: order.id, status: { in: ['PENDING', 'ACCEPTED'] } },
+    select: { id: true, riderId: true, status: true, reservationReleasedAt: true },
   });
 
   const riderId = order.assignedRiderId ?? activeOffer?.riderId;
@@ -466,16 +467,14 @@ async function lockAssignment(tx: Prisma.TransactionClient, orderId: string): Pr
   if (activeOffer) {
     await tx.$queryRaw`SELECT id FROM offers WHERE id = ${activeOffer.id}::uuid FOR UPDATE`;
   }
+  return activeOffer;
 }
 
 async function releaseAssignment(
   tx: Prisma.TransactionClient,
-  orderId: string,
+  activeOffer: ActiveOffer | null,
   offerStatus: 'CANCELLED' | 'COMPLETED',
 ): Promise<void> {
-  const activeOffer = await tx.offer.findFirst({
-    where: { orderId, status: { in: ['PENDING', 'ACCEPTED'] } },
-  });
   if (!activeOffer) {
     return;
   }

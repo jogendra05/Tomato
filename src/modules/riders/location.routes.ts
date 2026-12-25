@@ -27,7 +27,9 @@ export function createRiderLocationRouter(options: {
       }
       const riderId = riderIdSchema.parse(req.params.id);
       const body = updateLocationSchema.parse(req.body);
-      const result = await updateRiderLocation(options.prisma, options.redis, riderId, body);
+      const result = await updateRiderLocation(options.prisma, options.redis, riderId, body, {
+        statusCacheSeconds: options.env.RIDER_STATUS_CACHE_SECONDS,
+      });
       res.status(200).json(result);
     }),
   );

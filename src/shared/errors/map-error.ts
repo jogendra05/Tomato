@@ -17,6 +17,9 @@ const PRISMA_UNAVAILABLE_CODES = new Set([
 /** SQLSTATE class 08 (connection), 57P0x (server shutdown or restart) and 53300 (too many clients). */
 const UNAVAILABLE_SQLSTATE = /^(08[0-9A-Z]{3}|57P0[1-5]|53300)$/;
 
+/** PostgreSQL rolled the transaction back: serialization failure or deadlock victim. */
+const RETRYABLE_TRANSACTION_SQLSTATE = new Set(['40001', '40P01']);
+
 const NETWORK_ERROR_CODES = new Set([
   'ECONNREFUSED',
   'ECONNRESET',
@@ -65,6 +68,15 @@ function readSqlState(error: unknown): string | undefined {
   return undefined;
 }
 
+/** True only when the whole transaction was rolled back, so running it again is safe. */
+export function isRetryableTransactionError(error: unknown): boolean {
+  const sqlState = readSqlState(error);
+  if (sqlState !== undefined) {
+    return RETRYABLE_TRANSACTION_SQLSTATE.has(sqlState);
+  }
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034';
+}
+
 export function isDependencyUnavailable(error: unknown): boolean {
   if (error instanceof Prisma.PrismaClientInitializationError) {
     return true;
@@ -92,6 +104,7 @@ export function isDependencyUnavailable(error: unknown): boolean {
     /can't reach database server/i.test(message) ||
     /connection.*(closed|terminated|timed out|timeout)/i.test(message) ||
     /redis.*(closed|unavailable|timed out|timeout)/i.test(message) ||
+    /^command timed out$/i.test(message) ||
     /stream isn't writeable/i.test(message) ||
     /connect etimedout/i.test(message) ||
     /Redis did not become ready/i.test(message) ||
@@ -165,7 +178,7 @@ export function rethrowMappedError(error: unknown, options: ErrorMapOptions): ne
     });
   }
 
-  if (isDependencyUnavailable(error)) {
+  if (isDependencyUnavailable(error) || isRetryableTransactionError(error)) {
     logMappedFailure(error, options, 503);
     throw new AppError(503, 'DEPENDENCY_UNAVAILABLE', options.unavailableMessage, [], true, {
       cause: error,

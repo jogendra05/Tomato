@@ -2,6 +2,7 @@ import { Redis } from 'ioredis';
 import { getLogger } from '../../shared/observability/logger.js';
 
 const REDIS_CONNECT_TIMEOUT_MS = 2000;
+const REDIS_COMMAND_TIMEOUT_MS = 2000;
 const REDIS_RETRY_BASE_DELAY_MS = 200;
 const REDIS_RETRY_MAX_DELAY_MS = 2000;
 const REDIS_ERROR_LOG_INTERVAL_MS = 5000;
@@ -72,6 +73,8 @@ export function getRedisClient(redisUrl: string): Redis {
       enableReadyCheck: true,
       enableOfflineQueue: false,
       connectTimeout: REDIS_CONNECT_TIMEOUT_MS,
+      // A frozen server keeps the socket open, so without this a command would wait forever.
+      commandTimeout: REDIS_COMMAND_TIMEOUT_MS,
       retryStrategy: redisRetryDelayMs,
     });
 

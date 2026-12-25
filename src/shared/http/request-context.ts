@@ -4,7 +4,11 @@ import type { NextFunction, Request, Response } from 'express';
 import { REQUEST_ID_HEADER } from '../../config/constants.js';
 
 const requestIds = new WeakMap<Request, string>();
-const requestContext = new AsyncLocalStorage<{ requestId: string; correlationId: string }>();
+const requestContext = new AsyncLocalStorage<{
+  requestId: string;
+  correlationId: string;
+  causationId?: string;
+}>();
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -42,4 +46,17 @@ export function getCurrentRequestId(): string {
 
 export function getCurrentCorrelationId(): string | undefined {
   return requestContext.getStore()?.correlationId;
+}
+
+/** Set only while handling an event: the ID of the event that caused the current work. */
+export function getCurrentCausationId(): string | undefined {
+  return requestContext.getStore()?.causationId;
+}
+
+/** Events and logs written by `run` keep the correlation ID of the event being handled. */
+export function runWithEventContext<T>(
+  event: { correlationId: string; causationId?: string },
+  run: () => Promise<T>,
+): Promise<T> {
+  return requestContext.run({ requestId: event.correlationId, ...event }, run);
 }

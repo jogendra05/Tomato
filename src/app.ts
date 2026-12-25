@@ -1,4 +1,4 @@
-import express, { type Express } from 'express';
+import express, { type Express, type RequestHandler } from 'express';
 import type { PrismaClient } from '@prisma/client';
 import helmet from 'helmet';
 import type { Redis } from 'ioredis';
@@ -6,6 +6,7 @@ import { JSON_BODY_LIMIT, RATE_LIMIT_WINDOW_MS } from './config/constants.js';
 import type { Env } from './config/env.js';
 import { openApiDocsHtml } from './docs/html.js';
 import { openApiDocument } from './docs/openapi.js';
+import { publishWorkerWake } from './infrastructure/outbox/wake.js';
 import { createEvalActorsRouter } from './modules/actors/eval-actors.routes.js';
 import { createOrderRouter } from './modules/orders/order.routes.js';
 import { createPaymentWebhookRouter } from './modules/payments/webhook.routes.js';
@@ -35,6 +36,26 @@ export type CreateAppOptions = {
   trackingHub?: TrackingHub;
   supportProvider?: SupportProvider;
 };
+
+/** These requests commit outbox events. Location pings and support questions do not. */
+const EVENT_WRITING_PATH = /^\/(orders|payments|riders\/[^/]+\/offers)(\/|$)/;
+
+function wakeWorkerAfterWrite(redis: Redis): RequestHandler {
+  return (req, res, next) => {
+    if (req.method === 'POST' && EVENT_WRITING_PATH.test(req.path)) {
+      // Runs when the handler answers, even if the client has already gone. An error answer counts
+      // too, because a failure reported at commit time can still have committed.
+      const sendJson = res.json.bind(res);
+      res.json = (body: unknown) => {
+        if (res.statusCode < 300 || res.statusCode >= 500) {
+          publishWorkerWake(redis);
+        }
+        return sendJson(body);
+      };
+    }
+    next();
+  };
+}
 
 export function createApp(options: CreateAppOptions = {}): Express {
   const app = express();
@@ -86,6 +107,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
     res.status(200).type('html').send(openApiDocsHtml(openApiDocument));
   });
 
+  if (options.redis) {
+    app.use('/api', wakeWorkerAfterWrite(options.redis));
+  }
   if (options.env && options.prisma) {
     app.use('/api/eval', createEvalActorsRouter({ env: options.env, prisma: options.prisma }));
     app.use('/api/restaurants', createMenuRouter(options.prisma));
