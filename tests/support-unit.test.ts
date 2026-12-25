@@ -57,11 +57,11 @@ describe('model answers', () => {
   it('puts server sentences in place of the placeholders', () => {
     expect(
       renderModelAnswer(
-        'Sorry about the waiting. {STATUS} {ETA} Thank you!',
+        'We are sorry about the wait! {STATUS} {ETA}. Thank you',
         report({ eta_minutes: 7 }),
       ),
     ).toBe(
-      'Sorry about the waiting. Your order is READY. The current estimated delivery time is 7 minutes. Thank you!',
+      'We are sorry about the wait. Your order is READY. The current estimated delivery time is 7 minutes. Thank you.',
     );
   });
 
@@ -78,6 +78,9 @@ describe('model answers', () => {
     '{STATUS} Your rider is Anna.',
     '{STATUS} Your order is on its way.',
     '{STATUS} \u0414\u043e\u0441\u0442\u0430\u0432\u043b\u0435\u043d\u043e',
+    '{STATUS} What you are waiting for is here.',
+    '{STATUS} We are reaching you.',
+    'Is it here? {STATUS}',
     '{STATUS} {REFUND}',
     '{STATUS} {toString}',
     '{status}',
