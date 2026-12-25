@@ -291,7 +291,7 @@ describeIntegration('outbox relay integration', () => {
     expect(message.key).toBe(event.aggregateId);
   }, 20_000);
 
-  it('backs off after a publish failure and dead-letters after max attempts without deleting the row', async () => {
+  it('keeps events queued through a Kafka outage without using up their attempts', async () => {
     await disconnectKafkaProducer();
     const failingKafka = new Kafka({
       clientId: `m5-fail-${randomUUID()}`,
@@ -301,28 +301,42 @@ describeIntegration('outbox relay integration', () => {
       retry: { retries: 0 },
     });
 
-    const retryEvent = await insertEvent('order.accepted');
-    const afterRetry = await waitForEvent(
-      retryEvent.id,
-      (row) => row.lastError !== null && row.deadLetteredAt === null,
-      failingKafka,
-      5,
-    );
-    expect(afterRetry.publishedAt).toBeNull();
-    expect(afterRetry.deadLetteredAt).toBeNull();
-    expect(afterRetry.lastError).toBeTruthy();
+    const event = await insertEvent('order.accepted');
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const result = await relayOnce({ kafkaClient: failingKafka, maxAttempts: 1 });
+      expect(result.released).toBeGreaterThan(0);
+      expect(result.deadLettered).toBe(0);
+    }
+    const afterOutage = await prisma.outboxEvent.findUniqueOrThrow({ where: { id: event.id } });
+    expect(afterOutage).toMatchObject({
+      publishedAt: null,
+      deadLetteredAt: null,
+      attemptCount: 0,
+      lockedBy: null,
+    });
+    expect(afterOutage.lastError).toBeTruthy();
 
     await disconnectKafkaProducer();
-    const deadEvent = await insertEvent('order.ready');
-    const afterDead = await waitForEvent(
-      deadEvent.id,
-      (row) => row.deadLetteredAt !== null,
-      failingKafka,
-      1,
-    );
+    const published = await waitForEvent(event.id, (row) => row.publishedAt !== null);
+    expect(published.deadLetteredAt).toBeNull();
+  }, 20_000);
+
+  it('retries an invalid event with backoff, then dead-letters it without deleting the row', async () => {
+    const event = await insertEvent('order.ready');
+    await prisma.outboxEvent.update({
+      where: { id: event.id },
+      data: { payload: { event_id: event.id, note: 'not an envelope' } },
+    });
+    const healthy = await insertEvent('order.accepted');
+
+    const afterRetry = await waitForEvent(event.id, (row) => row.lastError !== null, kafka, 2);
+    expect(afterRetry.deadLetteredAt).toBeNull();
+    expect(afterRetry.availableAt.getTime()).toBeGreaterThan(Date.now() - 1000);
+    await waitForEvent(healthy.id, (row) => row.publishedAt !== null, kafka, 2);
+
+    const afterDead = await waitForEvent(event.id, (row) => row.deadLetteredAt !== null, kafka, 2);
     expect(afterDead.publishedAt).toBeNull();
-    expect(afterDead.deadLetteredAt).not.toBeNull();
-    expect(afterDead.id).toBe(deadEvent.id);
+    expect(afterDead.id).toBe(event.id);
   }, 20_000);
 
   it('rejects stale completion from a previous lease owner and lets the new owner finish', async () => {

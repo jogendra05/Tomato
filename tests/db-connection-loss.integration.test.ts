@@ -94,7 +94,7 @@ describe('database connection lost during a write', () => {
   }
 
   const lockOrder = (id: string) => `SELECT 1 FROM orders WHERE id = '${id}' FOR UPDATE`;
-  const ROW_LOCK = /SELECT id FROM orders[\s\S]*FOR UPDATE/;
+  const ROW_LOCK = /SELECT [^;]*FROM orders [^;]*FOR UPDATE/;
 
   it('order status waiting on the row lock', async () => {
     const actors = await seedActors(app);

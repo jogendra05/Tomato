@@ -10,6 +10,7 @@ import { ensureDomainTopics } from '../src/infrastructure/kafka/topics.js';
 import {
   RIDER_GEO_KEY,
   RIDER_LAST_SEEN_KEY,
+  RIDER_OBSERVATION_KEY,
   riderLocationKey,
 } from '../src/infrastructure/redis/location-keys.js';
 import { handleDispatchRequested } from '../src/modules/dispatch/dispatch.service.js';
@@ -541,6 +542,9 @@ describeIntegration('M6 dispatch engine', () => {
       .set('Authorization', `Bearer ${assignedRider.token}`);
     expect(accepted.status).toBe(200);
 
+    // Redis has been watched without a gap for longer than the offline window.
+    const watchedSince = { since: Date.now() - 120_000, last: Date.now() };
+    await redis.hset(RIDER_OBSERVATION_KEY, watchedSince);
     await redis.zadd(RIDER_LAST_SEEN_KEY, Date.now() - 61_000, assignedRider.id);
     await expireDueOffers({ prisma, redis, env: before.env });
     const afterOffline = await prisma.order.findUniqueOrThrow({ where: { id: orderId } });
@@ -562,6 +566,7 @@ describeIntegration('M6 dispatch engine', () => {
       .set('Authorization', `Bearer ${rider.token}`)
       .send({ status: 'PICKED_UP' });
     expect(picked.status).toBe(200);
+    await redis.hset(RIDER_OBSERVATION_KEY, { ...watchedSince, last: Date.now() });
     await redis.zadd(RIDER_LAST_SEEN_KEY, Date.now() - 61_000, rider.id);
     await expireDueOffers({ prisma, redis, env: afterPickup.env });
     const stillAssigned = await prisma.order.findUniqueOrThrow({ where: { id: pickedOrder } });

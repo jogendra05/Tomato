@@ -15,6 +15,7 @@ import {
 import { createTrackingHub, type TrackingHub } from '../src/modules/tracking/hub.js';
 import { handleDispatchRequested } from '../src/modules/dispatch/dispatch.service.js';
 import { disconnectKafkaProducer } from '../src/infrastructure/kafka/producer.js';
+import { subscribeWorkerWake } from '../src/infrastructure/outbox/wake.js';
 import { startOutboxRelay, type OutboxRelayHandle } from '../src/workers/outbox-relay.worker.js';
 import { startTrackingRelay } from '../src/workers/tracking-relay.worker.js';
 import { VALID_ENV } from './helpers/valid-env.js';
@@ -98,6 +99,7 @@ describeIntegration('M7 live order tracking', () => {
   let port: number;
   let env: Env;
   let relay: OutboxRelayHandle;
+  let wake: { stop: () => Promise<void> };
   let trackingStop: () => Promise<void>;
   const createdRiderIds: string[] = [];
 
@@ -143,9 +145,12 @@ describeIntegration('M7 live order tracking', () => {
       env,
       workerId: `m7-test-${process.pid}`,
     });
+    // As in src/worker.ts: the relay sleeps until the API reports new work.
+    wake = subscribeWorkerWake(redis, () => relay.wake());
   }, 30_000);
 
   afterAll(async () => {
+    await wake.stop();
     await relay.stop();
     await trackingStop();
     await hub.close();

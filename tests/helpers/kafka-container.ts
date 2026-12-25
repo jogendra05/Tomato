@@ -17,7 +17,14 @@ export async function assertDockerAvailable(): Promise<void> {
   }
 }
 
-export type KafkaContainer = { broker: string; kafka: Kafka; remove: () => Promise<void> };
+export type KafkaContainer = {
+  broker: string;
+  kafka: Kafka;
+  /** Freezes the broker: connections stay open but nothing answers, until `resume`. */
+  pause: () => Promise<void>;
+  resume: () => Promise<void>;
+  remove: () => Promise<void>;
+};
 
 /** Starts an empty broker with topic auto-creation off, as in docker-compose.yml. */
 export async function startEmptyKafka(port: number): Promise<KafkaContainer> {
@@ -82,7 +89,17 @@ export async function startEmptyKafka(port: number): Promise<KafkaContainer> {
     await remove();
     throw error;
   }
-  return { broker, kafka, remove };
+  return {
+    broker,
+    kafka,
+    pause: async () => {
+      await run('docker', ['pause', name]);
+    },
+    resume: async () => {
+      await run('docker', ['unpause', name]);
+    },
+    remove,
+  };
 }
 
 export async function readTopicPartitions(kafka: Kafka): Promise<Record<string, number>> {

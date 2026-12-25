@@ -21,7 +21,8 @@ const entry = path.join(repoRoot, 'dist/cli/create-admin.js');
 type CliResult = { code: number | null; stdout: string; stderr: string };
 
 /** G1-03: the only supported way to create an admin. */
-describe('create-admin CLI', () => {
+// Each test starts several Node processes, which takes over 5s on a slow machine.
+describe('create-admin CLI', { timeout: 30_000 }, () => {
   let database: TempDatabase;
   let prisma: PrismaClient;
   let redis: Redis;
