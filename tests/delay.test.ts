@@ -7,6 +7,7 @@ const thresholds = {
   dispatchWaitSeconds: 180,
   riderOfflineSeconds: 60,
   travelToleranceMinutes: 5,
+  pickupBufferMinutes: 3,
 };
 
 const now = new Date('2026-12-24T12:00:00.000Z');
@@ -17,12 +18,15 @@ function base(overrides: Partial<DelayClassificationInput> = {}): DelayClassific
     paymentStatus: 'SUCCEEDED',
     assignedRiderId: null,
     createdAt: new Date('2026-12-24T11:59:00.000Z'),
+    acceptDeadlineAt: new Date('2026-12-24T12:04:00.000Z'),
     acceptedAt: null,
     readyAt: null,
+    assignedAt: null,
     pickedUpAt: null,
     lastSeenAgeSeconds: null,
     locationFresh: false,
-    riderToRestaurantMinutes: null,
+    pickupTravelMinutes: null,
+    tripMinutes: 10,
     etaMinutes: null,
     now,
     thresholds,
@@ -73,7 +77,7 @@ describe('delay classifier', () => {
           readyAt: new Date('2026-12-24T11:59:00.000Z'),
           lastSeenAgeSeconds: 61,
           locationFresh: false,
-          riderToRestaurantMinutes: 4,
+          pickupTravelMinutes: 4,
         }),
       ).reason_code,
     ).toBe('RIDER_OFFLINE');
@@ -86,9 +90,10 @@ describe('delay classifier', () => {
           status: 'READY',
           assignedRiderId: 'rider-1',
           readyAt: new Date('2026-12-24T11:40:00.000Z'),
+          assignedAt: new Date('2026-12-24T11:41:00.000Z'),
           lastSeenAgeSeconds: 5,
           locationFresh: true,
-          riderToRestaurantMinutes: 4,
+          pickupTravelMinutes: 4,
         }),
       ).reason_code,
     ).toBe('RIDER_TO_RESTAURANT');
@@ -123,5 +128,58 @@ describe('delay classifier', () => {
         }),
       ).reason_code,
     ).toBe('UNKNOWN');
+  });
+
+  it('judges a long trip by its own travel time, not by a fixed limit', () => {
+    const longTrip = base({
+      status: 'PICKED_UP',
+      assignedRiderId: 'rider-1',
+      pickedUpAt: new Date('2026-12-24T11:35:00.000Z'),
+      lastSeenAgeSeconds: 5,
+      locationFresh: true,
+      etaMinutes: 15,
+      tripMinutes: 40,
+    });
+    expect(classifyOrderDelay(longTrip).reason_code).toBe('NOT_DELAYED');
+    // The same elapsed time, but the rider is now much farther from the customer.
+    expect(classifyOrderDelay({ ...longTrip, etaMinutes: 21 }).reason_code).toBe('DELIVERY_TRAVEL');
+  });
+
+  it('measures the pickup from the assignment, not from READY', () => {
+    const input = base({
+      status: 'READY',
+      assignedRiderId: 'rider-1',
+      readyAt: new Date('2026-12-24T11:00:00.000Z'),
+      assignedAt: new Date('2026-12-24T11:58:00.000Z'),
+      pickupTravelMinutes: 4,
+      lastSeenAgeSeconds: 5,
+      locationFresh: true,
+    });
+    expect(classifyOrderDelay(input).reason_code).toBe('NOT_DELAYED');
+    expect(classifyOrderDelay({ ...input, pickupTravelMinutes: null }).reason_code).toBe('UNKNOWN');
+    expect(classifyOrderDelay({ ...input, assignedAt: null }).reason_code).toBe('UNKNOWN');
+  });
+
+  it('reports a restaurant that missed the acceptance deadline', () => {
+    const late = classifyOrderDelay(base({ acceptDeadlineAt: now }));
+    expect(late.reason_code).toBe('RESTAURANT_PREPARATION');
+    expect(late.evidence).toContain('waiting_for=restaurant_acceptance');
+    expect(classifyOrderDelay(base({ acceptDeadlineAt: null })).reason_code).toBe('UNKNOWN');
+  });
+
+  it.each([
+    ['ACCEPTED', {}],
+    ['READY', {}],
+    ['PICKED_UP', { assignedRiderId: 'rider-1', lastSeenAgeSeconds: 5, locationFresh: true }],
+  ] as const)('does not guess when %s has no timestamp', (status, extra) => {
+    expect(classifyOrderDelay(base({ status, ...extra })).reason_code).toBe('UNKNOWN');
+  });
+
+  it.each(['DELIVERED', 'CANCELLED'] as const)('never reports a %s order as delayed', (status) => {
+    const old = new Date('2026-12-24T01:00:00.000Z');
+    const result = classifyOrderDelay(
+      base({ status, createdAt: old, acceptedAt: old, readyAt: old, paymentStatus: 'PENDING' }),
+    );
+    expect(result.reason_code).toBe('NOT_DELAYED');
   });
 });

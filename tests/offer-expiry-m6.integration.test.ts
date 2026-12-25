@@ -2,8 +2,9 @@ import { PrismaClient } from '@prisma/client';
 import { Redis } from 'ioredis';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
+import { createApiHeartbeat } from '../src/infrastructure/redis/api-heartbeat.js';
 import { expireDueOffers } from '../src/modules/dispatch/expiry.service.js';
-import { getOrderTimelineTool } from '../src/modules/support/tools.js';
+import { executeSupportTool } from '../src/modules/support/tools.js';
 import { startOfferExpiryLoop } from '../src/workers/offer-expiry.worker.js';
 import {
   expectLoadsIntact,
@@ -81,6 +82,9 @@ describe('offer expiry and offline riders', () => {
     };
     ping();
     const pinger = setInterval(ping, 1000);
+    // The API process stays up in these tests; only its network or Redis fails.
+    const heartbeat = createApiHeartbeat(fixture.redis);
+    heartbeat.start();
     const loop = startOfferExpiryLoop({
       prisma: fixture.prisma,
       redis,
@@ -90,6 +94,7 @@ describe('offer expiry and offline riders', () => {
       await run(network);
     } finally {
       clearInterval(pinger);
+      await heartbeat.stop();
       await loop.stop();
       redis.disconnect();
     }
@@ -169,6 +174,8 @@ describe('offer expiry and offline riders', () => {
     await ping();
     await pretendObservedFor(redis, 300);
     const pinger = setInterval(() => void ping(), 800);
+    const heartbeat = createApiHeartbeat(redis);
+    heartbeat.start();
     const loop = startOfferExpiryLoop({
       prisma: flaky,
       redis,
@@ -198,6 +205,7 @@ describe('offer expiry and offline riders', () => {
       await expectLoadsIntact(prisma);
     } finally {
       clearInterval(pinger);
+      await heartbeat.stop();
       await loop.stop();
       await flaky.$disconnect();
       await proxy.close();
@@ -327,8 +335,10 @@ describe('offer expiry and offline riders', () => {
       expect((await prisma.offer.findUniqueOrThrow({ where: { id: row!.offerId } })).status).toBe(
         finalStatus,
       );
-      const timeline = await getOrderTimelineTool({
+      const timeline = await executeSupportTool('get_order_timeline', {
         prisma,
+        redis: fixture.redis,
+        env: fixture.env,
         actor: { userId: actors.customers[0]!.id, role: 'CUSTOMER' },
         orderId: row!.orderId,
       });

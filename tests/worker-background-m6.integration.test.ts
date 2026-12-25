@@ -158,7 +158,8 @@ describe('worker background loops', () => {
         'every event of the order to be published',
         async () => {
           const rows = await fixture.prisma.outboxEvent.findMany({
-            where: { aggregateId: order.id },
+            // The acceptance deadline is an event for later.
+            where: { aggregateId: order.id, availableAt: { lte: new Date() } },
           });
           return rows.length >= 3 && rows.every((row) => row.publishedAt !== null);
         },

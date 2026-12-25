@@ -147,10 +147,10 @@ export async function pingRiders(
   );
 }
 
-/** As if a worker had been watching Redis without a gap for the last `seconds`. */
+/** As if an API had been up and a worker had been watching Redis for the last `seconds`. */
 export async function pretendObservedFor(redis: Redis, seconds: number): Promise<void> {
   const now = await redisNowMs(redis);
-  await redis.hset(RIDER_OBSERVATION_KEY, { since: now - seconds * 1000, last: now });
+  await redis.hset(RIDER_OBSERVATION_KEY, { since: now - seconds * 1000, last: now, api: now });
 }
 
 export async function pretendLastSeen(

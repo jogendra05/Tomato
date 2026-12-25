@@ -199,7 +199,11 @@ describe('dispatch among full riders', () => {
     const [orderId] = await insertReadyOrders(fixture.prisma, actors, 1);
     const down = new Redis('redis://127.0.0.1:1', { lazyConnect: true, retryStrategy: () => null });
     down.on('error', () => undefined);
-    for (let failure = 0; failure < fixture.env.DISPATCH_MAX_RAPID_ATTEMPTS - 1; failure += 1) {
+    for (
+      let failure = 0;
+      failure < fixture.env.DISPATCH_RETRY_DELAYS_SECONDS.length + 1;
+      failure += 1
+    ) {
       await dispatch(orderId!, fixture.prisma, down);
     }
     const read = () => fixture.prisma.order.findUniqueOrThrow({ where: { id: orderId } });

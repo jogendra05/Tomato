@@ -125,7 +125,7 @@ describeIntegration('M7 live order tracking', () => {
       EVAL_ACTORS_ENABLED: 'true',
       SSE_HEARTBEAT_SECONDS: '1',
     });
-    hub = createTrackingHub({ redis, env });
+    hub = createTrackingHub({ prisma, redis, env });
     const app = createApp({ env, prisma, redis, trackingHub: hub });
     server = createServer(app);
     await new Promise<void>((resolve) => {
@@ -499,6 +499,8 @@ describeIntegration('M7 live order tracking', () => {
     });
     expect(pickedUp.status).toBe(200);
 
+    // Three seconds later this rider has been silent for the whole offline window.
+    await redis.zadd(RIDER_LAST_SEEN_KEY, Date.now() - 57_000, seeded.rider.id);
     const { response, abort } = await openTrack(orderId, seeded.customer.token);
     const reader = response.body!.getReader();
     const snapshotRead = await readSseEvents(reader, {
@@ -510,15 +512,8 @@ describeIntegration('M7 live order tracking', () => {
     ) as { eta_minutes: number | null };
     expect(snapshot.eta_minutes).not.toBeNull();
 
-    await redis.zadd(RIDER_LAST_SEEN_KEY, Date.now() - 61_000, seeded.rider.id);
-    const staleGet = await fetch(`http://127.0.0.1:${port}/api/orders/${orderId}`, {
-      headers: { Authorization: `Bearer ${seeded.customer.token}` },
-    });
-    const staleBody = (await staleGet.json()) as { eta_minutes: number | null };
-    expect(staleBody.eta_minutes).toBeNull();
-
     const live = await readSseEvents(reader, {
-      timeoutMs: 4000,
+      timeoutMs: 8000,
       until: (events) =>
         events.some((event) => {
           if (event.event !== 'eta') {
@@ -537,6 +532,11 @@ describeIntegration('M7 live order tracking', () => {
         return payload.eta_minutes === null;
       }),
     ).toBe(true);
+    const staleGet = await fetch(`http://127.0.0.1:${port}/api/orders/${orderId}`, {
+      headers: { Authorization: `Bearer ${seeded.customer.token}` },
+    });
+    const staleBody = (await staleGet.json()) as { eta_minutes: number | null };
+    expect(staleBody.eta_minutes).toBeNull();
     abort.abort();
   }, 20_000);
 
@@ -622,7 +622,7 @@ describeIntegration('M7 live order tracking', () => {
       queryCount += 1;
     });
 
-    const localHub = createTrackingHub({ redis, env });
+    const localHub = createTrackingHub({ prisma: queryPrisma, redis, env });
     const localApp = createApp({ env, prisma: queryPrisma, redis, trackingHub: localHub });
     const localServer = createServer(localApp);
     await new Promise<void>((resolve) => {

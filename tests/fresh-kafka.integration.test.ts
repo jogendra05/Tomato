@@ -94,8 +94,11 @@ describe('worker on a new Kafka broker', () => {
     );
     expect(offer).toMatchObject({ riderId: rider.id, status: 'PENDING' });
     await waitFor(
-      'every outbox row to be published',
-      async () => (await prisma.outboxEvent.count({ where: { publishedAt: null } })) === 0,
+      'every due outbox row to be published',
+      async () =>
+        (await prisma.outboxEvent.count({
+          where: { publishedAt: null, availableAt: { lte: new Date() } },
+        })) === 0,
     );
     expect(await prisma.outboxEvent.count({ where: { deadLetteredAt: { not: null } } })).toBe(0);
   }

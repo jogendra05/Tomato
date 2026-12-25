@@ -367,10 +367,16 @@ describe('OpenAPI contract', () => {
     expect(operation('post', location.path).description).toMatch(/deactivated rider gets 404/i);
   });
 
-  it('documents 429 with Retry-After for rate limits and without it for busy support', async () => {
+  it('sends Retry-After with every rate limit, and not when support is busy', async () => {
     const limited = createApp({
-      env: { ...env, WEBHOOK_RATE_LIMIT_PER_MINUTE: 1, EVAL_RATE_LIMIT_PER_MINUTE: 1 },
+      env: {
+        ...env,
+        WEBHOOK_RATE_LIMIT_PER_MINUTE: 1,
+        EVAL_RATE_LIMIT_PER_MINUTE: 1,
+        SUPPORT_RATE_LIMIT_PER_MINUTE: 1,
+      },
       prisma,
+      redis,
     });
     for (const path of ['/api/payments/webhook', '/api/eval/actors']) {
       await request(limited).post(path).send({});
@@ -380,6 +386,23 @@ describe('OpenAPI contract', () => {
     }
 
     const order = await createOrderUntil(app, env, actors, 'PLACED');
+    const question = {
+      method: 'post',
+      path: '/api/support/ask',
+      body: { order_id: order.id, question: 'Where is it?' },
+      on: limited,
+    } as const;
+    await request(limited)
+      .post(question.path)
+      .set('Authorization', `Bearer ${actors.customers[0]!.token}`)
+      .send(question.body);
+    const tooMany = await call({ ...question, actor: actors.customers[0]!, status: 429 });
+    expect(tooMany.headers).toHaveProperty('retry-after');
+    expect(tooMany.body.error.code).toBe('RATE_LIMITED');
+    expect(operation('post', question.path).responses['429']!.headers).toHaveProperty(
+      'Retry-After',
+    );
+
     const busy = createApp({
       env: { ...env, AI_MAX_CONCURRENCY: 1 },
       prisma,
@@ -402,9 +425,9 @@ describe('OpenAPI contract', () => {
     await (busy.locals.trackingHub as TrackingHub).close();
     expect(refused.body.error.code).toBe('SUPPORT_BUSY');
     expect(refused.headers).not.toHaveProperty('retry-after');
-    const documented = operation('post', '/api/support/ask').responses['429']!;
-    expect(documented.description).toContain('SUPPORT_BUSY');
-    expect(documented.headers).toBeUndefined();
+    const { description } = operation('post', question.path).responses['429']!;
+    expect(description).toContain('SUPPORT_BUSY');
+    expect(description).toContain('RATE_LIMITED');
   });
 
   it('serves the same document, and a script-free page that escapes HTML', async () => {

@@ -1,63 +1,89 @@
 import { describe, expect, it } from 'vitest';
-import { answerInventsFacts, buildDeterministicAnswer } from '../src/modules/support/fallback.js';
-import type { SupportFacts } from '../src/modules/support/tools.js';
+import { buildDeterministicAnswer, renderModelAnswer } from '../src/modules/support/answer.js';
+import type { SupportReport } from '../src/modules/support/tools.js';
 
-const facts: SupportFacts = {
-  status: 'PLACED',
-  payment_status: 'PENDING',
-  assigned_rider_id: null,
-  rider_location: null,
-  last_seen_age_seconds: null,
-  location_fresh: false,
-  eta_minutes: null,
-};
-
-describe('support fallback', () => {
-  it('builds a deterministic where-is-my-order answer from tool facts', () => {
-    const answer = buildDeterministicAnswer({
-      question: 'Where is my order?',
-      facts,
-      delay: {
-        reason_code: 'NOT_DELAYED',
-        summary: 'The current estimate is within the expected delivery window.',
-        evidence: ['status=PLACED'],
-        confidence: 0.75,
-      },
-    });
-    expect(answer).toContain('PLACED');
-    expect(answer.toLowerCase()).toContain('stale');
-  });
-
-  it('detects invented order status in a model answer', () => {
-    expect(answerInventsFacts('Your order is DELIVERED.', facts)).toBe(true);
-    expect(answerInventsFacts('Your order is PLACED.', facts)).toBe(false);
-  });
-
-  it('detects invented live location and ETA when telemetry is missing', () => {
-    expect(
-      answerInventsFacts('The rider is live at lat 1.23 lng 4.56 and arriving now.', facts),
-    ).toBe(true);
-    expect(answerInventsFacts('The current estimated delivery time is 18 minutes.', facts)).toBe(
-      true,
-    );
-    expect(answerInventsFacts('Your order is PLACED.', facts)).toBe(false);
-  });
-
-  it('detects invented coordinates even when telemetry is fresh', () => {
-    const freshFacts: SupportFacts = {
-      ...facts,
+function report(facts: Partial<SupportReport['facts']> = {}, needsOperator = false): SupportReport {
+  return {
+    facts: {
       status: 'READY',
-      assigned_rider_id: 'rider-1',
-      rider_location: { lat: 19.2, lng: 73.1, received_at: '2026-12-24T00:00:00.000Z' },
-      last_seen_age_seconds: 2,
-      location_fresh: true,
-      eta_minutes: 3,
-    };
-    expect(answerInventsFacts('Your order is READY. The rider is at 1.23, 4.56.', freshFacts)).toBe(
-      true,
+      payment_status: 'SUCCEEDED',
+      assigned_rider_id: null,
+      rider_location: null,
+      last_seen_age_seconds: null,
+      location_fresh: false,
+      eta_minutes: null,
+      ...facts,
+    },
+    delay: {
+      reason_code: 'NOT_DELAYED',
+      summary: 'The search for a rider is within the expected time.',
+      evidence: ['status=READY'],
+      confidence: 0.8,
+    },
+    needsOperator,
+  };
+}
+
+describe('fixed support answers', () => {
+  it('states the status and says what is not known', () => {
+    const answer = buildDeterministicAnswer('Where is my order?', report());
+    expect(answer).toContain('Your order is READY.');
+    expect(answer).toContain('unavailable or stale');
+    expect(answer).toContain('no current estimated delivery time');
+  });
+
+  it('marks an old location as stale and shows its age', () => {
+    const answer = buildDeterministicAnswer(
+      'Where is my order?',
+      report({ assigned_rider_id: 'rider-1', last_seen_age_seconds: 95 }),
     );
-    expect(answerInventsFacts('Your order is READY. The rider is at 19.2, 73.1.', freshFacts)).toBe(
-      false,
+    expect(answer).toContain('stale: it was received 95 seconds ago');
+  });
+
+  it.each(['DELIVERED', 'CANCELLED'])('says only the final status of a %s order', (status) => {
+    for (const question of ['Where is my order?', 'Why is it late?']) {
+      expect(buildDeterministicAnswer(question, report({ status }))).toBe(
+        `Your order is ${status}.`,
+      );
+    }
+  });
+
+  it('says when an operator has to step in', () => {
+    expect(buildDeterministicAnswer('Where?', report({}, true))).toContain('needs help');
+  });
+});
+
+describe('model answers', () => {
+  it('puts server sentences in place of the placeholders', () => {
+    expect(
+      renderModelAnswer(
+        'Sorry about the waiting. {STATUS} {ETA} Thank you!',
+        report({ eta_minutes: 7 }),
+      ),
+    ).toBe(
+      'Sorry about the waiting. Your order is READY. The current estimated delivery time is 7 minutes. Thank you!',
     );
+  });
+
+  it.each([
+    'Your order is READY.',
+    'Your order is DELIVERED.',
+    '{STATUS} It was delivered.',
+    '{STATUS} It arrives in 18 minutes.',
+    '{STATUS} It arrives in eighteen minutes.',
+    '{STATUS} The rider is at 1.23, 4.56.',
+    '{STATUS} The rider is around the corner.',
+    '{STATUS} The restaurant forgot your food.',
+    '{STATUS} You will get a refund.',
+    '{STATUS} Your rider is Anna.',
+    '{STATUS} Your order is on its way.',
+    '{STATUS} \u0414\u043e\u0441\u0442\u0430\u0432\u043b\u0435\u043d\u043e',
+    '{STATUS} {REFUND}',
+    '{STATUS} {toString}',
+    '{status}',
+    'Hello, thank you for the question.',
+    '',
+  ])('refuses %j', (text) => {
+    expect(renderModelAnswer(text, report())).toBeNull();
   });
 });
