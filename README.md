@@ -107,7 +107,7 @@ The API listens on `PORT` and currently serves:
 - `POST /api/orders/:id/status` — legal lifecycle transitions; unpaid accept returns `409 PAYMENT_REQUIRED`
 - `POST /api/payments/webhook` — HMAC-SHA256 over the exact raw body; duplicate event IDs return `409 WEBHOOK_REPLAYED`
 - `POST /api/riders/:id/location` — rider location ping; latitude must be within Redis GEO `[-85.05112878, 85.05112878]`; duplicate or lower `sequence` returns `409 STALE_LOCATION_UPDATE`
-- `GET /api/riders/:id/offers` — pending unexpired offers for the authenticated rider
+- `GET /api/riders/:id/offers` — offers the authenticated rider still has to answer; two orders on one route may be offered together
 - `POST /api/riders/:id/offers/:offerId/accept` — accept a pending offer; success status `ASSIGNED`
 - `POST /api/riders/:id/offers/:offerId/reject` — reject a pending offer and release capacity once
 - `POST /api/support/ask` — customer support for the caller's own order; admin may ask about any order
@@ -145,6 +145,32 @@ npm run order:redrive -- --order-id <id>
 
 A redrive reopens the acceptance time or starts a new round of dispatch. The alternative is to cancel the order as an admin through `POST /api/orders/:id/status`. Refunds are made outside this system.
 
+## Batching and surge
+
+Two waiting orders whose routes fit are offered to one rider, and riders are kept where more orders wait per free rider.
+
+| Variable                       | Default | Meaning                                                                |
+| ------------------------------ | ------- | ---------------------------------------------------------------------- |
+| `DISPATCH_BATCHING_ENABLED`    | `true`  | `false` offers every order on its own                                  |
+| `DISPATCH_BATCH_MAX_DETOUR_KM` | `2`     | Most extra kilometres one order may lose to the other                  |
+| `SURGE_ENABLED`                | `true`  | `false` ranks riders by distance alone                                 |
+| `SURGE_ZONE_KM`                | `2`     | Width of a zone                                                        |
+| `SURGE_PRESSURE_TOLERANCE`     | `1`     | Differences in waiting orders per free place that still count as equal |
+| `SURGE_WEIGHT_KM`              | `0.5`   | Penalty in km per unit of difference above the tolerance               |
+| `SURGE_MAX_PENALTY_KM`         | `2`     | Largest penalty                                                        |
+
+The worker reads them. Run the migration, start the API, stop every API process of an older version, and only then start the worker. The worker makes the batches, so no older API ever sees one.
+
+Running old and new API processes together with batching on is not supported. The data stays correct if it happens: each order has at most one rider, loads match, and an offer whose acceptance was stored is never given back at its deadline. But an old API does not know the second order of a batch that a new API accepted. It does not list it, answers `ASSIGNED` to an accept without storing it, refuses to decline it with `409`, and allows its pickup until the expiry worker has taken it back at the deadline.
+
+Before going back to an older version, restart the worker with `DISPATCH_BATCHING_ENABLED=false` and keep it running until this returns 0. An old worker would leave such an order with its rider:
+
+```sql
+SELECT COUNT(*) FROM offers
+WHERE batch_id IS NOT NULL
+  AND (status = 'PENDING' OR (status = 'ACCEPTED' AND accepted_at IS NULL));
+```
+
 ## Database cleanup
 
 The worker removes old technical records every `CLEANUP_INTERVAL_SECONDS`: sent outbox events of finished orders after `OUTBOX_RETENTION_HOURS`, consumer records, and delay findings after `DELAY_ASSESSMENT_RETENTION_DAYS`. Orders, payments, offers and order events are never deleted. To see or run it by hand:
@@ -163,7 +189,7 @@ WEBHOOK_SECRET=<the API's value> npm run simulate -- --base-url http://127.0.0.1
 WEBHOOK_SECRET=<the API's value> npm run simulate -- --orders 300 --duration 120
 ```
 
-It prints a JSON report and exits with `1` if any order failed or did not finish, if it saw a duplicate assignment, a rider over capacity or a location after delivery, if customers never saw a rider location, if a request got a server error or no answer, or if tracking was slow. Run it with `--help` for all options.
+It prints a JSON report and exits with `1` if any order failed or did not finish, if it saw a duplicate assignment, a rider over capacity or a location after delivery, if customers never saw a rider location, if a request got a server error or no answer, or if tracking was slow. Run it with `--help` for all options, including several zones, scattered customers, rejected or ignored offers and cancellations.
 
 ## Docker Compose
 
@@ -237,6 +263,10 @@ Measured on one laptop (12 CPU threads) with a 20 ms database round trip: 300 or
 
 ## Current limitations
 
+- Two orders are compared with at most the 50 longest waiting ones near the restaurant. If none of them fits, the order goes alone.
+- The ETA of an order does not include the other stops of its rider, whether they come from a batch or from single offers.
+- Distances for batching and surge are straight lines, not roads. Zones have hard borders; `SURGE_MAX_PENALTY_KM` limits the effect.
+- A zone without waiting orders can lose its last rider to a busy neighbour. The penalty only lets a rider win instead who is up to `SURGE_MAX_PENALTY_KM` further away.
 - `GET /docs` is a static page, not an interactive Swagger UI. The machine-readable contract is `GET /openapi.json`.
 - A deactivated account can still read its own data until its token expires. A rider deactivated after pickup cannot complete the delivery until reactivated.
 - Rate limits and the limit on simultaneous model calls are held in API memory, so they reset on restart and assume one API replica.
