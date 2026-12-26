@@ -91,6 +91,18 @@ describe('support answers', () => {
     expect(answer.body.delay.reason_code).toBe('UNKNOWN');
   });
 
+  it('judges the pickup of an order that came with an accepted batch and is not answered', async () => {
+    const orderId = await assigned();
+    await prisma.offer.updateMany({
+      where: { orderId },
+      data: { acceptedAt: null, batchId: randomUUID(), batchPosition: 2 },
+    });
+    const answer = await ask(app, orderId);
+    expect(answer.status).toBe(200);
+    expect(answer.body.facts.assigned_rider_id).toBe(actors.riders[0]!.id);
+    expect(answer.body.delay.reason_code).toBe('NOT_DELAYED');
+  });
+
   it('finds the location with the first question after a start', async () => {
     const orderId = await assigned();
     // Not connected yet and without a queue for commands, like the client of a new API process.

@@ -23,7 +23,13 @@ export type FakeBehaviour =
   /** Orders become READY and stay so. */
   | 'never-offers'
   /** Every location ping gets HTTP 500, although streams show locations. */
-  | 'failing-pings';
+  | 'failing-pings'
+  /** Grants a cancellation and goes on with the order. */
+  | 'undone-cancellation'
+  | 'cancelled-stream-stays-open'
+  /** Offers an order only after its cancellation, and lets a rider accept it. */
+  | 'offers-cancelled-order'
+  | 'location-after-cancellation';
 
 type FakeOrder = {
   id: string;
@@ -69,6 +75,16 @@ export async function startFakeApi(
         sendLocation(order);
       }
       if (behaviour !== 'stream-stays-open') {
+        order.streams.forEach((stream) => stream.end());
+      }
+    }
+    if (status === 'CANCELLED') {
+      if (behaviour === 'location-after-cancellation') {
+        sendLocation(order);
+      }
+      order.offeredTo = behaviour === 'offers-cancelled-order' ? riders.slice(0, 1) : [];
+      order.riderId = null;
+      if (behaviour !== 'cancelled-stream-stays-open') {
         order.streams.forEach((stream) => stream.end());
       }
     }
@@ -129,8 +145,18 @@ export async function startFakeApi(
     }
     if (group === 'orders' && order && action === 'status') {
       const { status } = JSON.parse(raw) as { status: string };
+      if (order.status === 'CANCELLED') {
+        return fail(409, 'INVALID_ORDER_TRANSITION');
+      }
+      if (status === 'CANCELLED' && behaviour === 'undone-cancellation') {
+        return json(200, { status });
+      }
       move(order, status);
-      if (status === 'READY' && behaviour !== 'never-offers') {
+      if (
+        status === 'READY' &&
+        behaviour !== 'never-offers' &&
+        behaviour !== 'offers-cancelled-order'
+      ) {
         const next = [...orders.keys()].indexOf(order.id) % riders.length;
         order.offeredTo =
           behaviour === 'double-assignment'

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { runSimulation, type SimulationReport } from '../scripts/simulation.js';
+import {
+  runSimulation,
+  type SimulationOptions,
+  type SimulationReport,
+} from '../scripts/simulation.js';
 import { runSimulator, startFakeApi, type FakeBehaviour } from './helpers/fake-api.js';
 
 const SECRET = 'fake-api-webhook-secret';
@@ -8,7 +12,7 @@ const SECRET = 'fake-api-webhook-secret';
 describe('simulator verdict', () => {
   async function simulate(
     behaviour: FakeBehaviour,
-    overrides: { webhookSecret?: string; settleSeconds?: number } = {},
+    overrides: Partial<SimulationOptions> = {},
   ): Promise<SimulationReport> {
     const api = await startFakeApi(behaviour, SECRET);
     try {
@@ -76,6 +80,37 @@ describe('simulator verdict', () => {
     },
     10_000,
   );
+
+  describe('with every order cancelled by its restaurant', () => {
+    // Longer than the simulator waits before it cancels, so no rider has picked up by then.
+    const cancelling = { travelMs: 4200, scenario: { cancelPercent: 100 } };
+
+    it('passes a correct backend', async () => {
+      const report = await simulate('correct', cancelling);
+      expect(report.violations).toEqual([]);
+      expect(report.orders).toMatchObject({ requested: 4, delivered: 0, failed: 0, pending: 0 });
+      expect(report.scenario).toMatchObject({
+        cancelled: 4,
+        cancellations_undone: 0,
+        accepted_after_cancel: 0,
+      });
+    }, 20_000);
+
+    it.each<[FakeBehaviour, RegExp]>([
+      ['undone-cancellation', /4 cancelled orders or their streams did not end as cancelled/],
+      ['cancelled-stream-stays-open', /4 cancelled orders or their streams did not end/],
+      ['offers-cancelled-order', /[1-4] offers were accepted after the order was cancelled/],
+      ['location-after-cancellation', /[1-9]\d* rider locations were sent after .*cancellation/],
+    ])(
+      'fails a backend with %s',
+      async (behaviour, violation) => {
+        const report = await simulate(behaviour, cancelling);
+        expect(report.passed).toBe(false);
+        expect(report.violations.join('\n')).toMatch(violation);
+      },
+      20_000,
+    );
+  });
 
   it('fails at once, with the reason, when every payment is refused', async () => {
     const report = await simulate('correct', { webhookSecret: 'wrong', settleSeconds: 30 });
