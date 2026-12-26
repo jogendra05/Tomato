@@ -9,6 +9,21 @@ export function isRedisGeoLatitude(lat: number): boolean {
   return lat >= REDIS_GEO_MIN_LATITUDE && lat <= REDIS_GEO_MAX_LATITUDE;
 }
 
+/**
+ * The same place in a form that the Redis GEO index can find. Redis puts a point at exactly 180° or
+ * at the northern limit outside its grid, where a search from nearby does not look.
+ */
+export function toRedisGeoPosition(point: { lat: number; lng: number }): {
+  lat: number;
+  lng: number;
+} {
+  return {
+    // About 10 cm further south.
+    lat: Math.min(point.lat, REDIS_GEO_MAX_LATITUDE - 1e-6),
+    lng: point.lng === MAX_LONGITUDE ? MIN_LONGITUDE : point.lng,
+  };
+}
+
 export function wrapLongitude(lng: number): number {
   if (lng >= MIN_LONGITUDE && lng <= MAX_LONGITUDE) {
     return lng;

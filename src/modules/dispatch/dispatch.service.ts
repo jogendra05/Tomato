@@ -1,30 +1,39 @@
 import { randomUUID } from 'node:crypto';
-import { Prisma, type PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import type { Redis } from 'ioredis';
 import { DISPATCH_TRANSACTION_OPTIONS } from '../../config/constants.js';
 import { isApiSilent } from '../../infrastructure/redis/rider-presence.js';
 import type { Env } from '../../config/env.js';
+import { isDependencyUnavailable } from '../../shared/errors/map-error.js';
 import { withTransactionRetry } from '../../shared/database/transaction-retry.js';
 import { getLogger } from '../../shared/observability/logger.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
 import { alertOperations, markForAttention } from '../orders/attention.js';
 import { notifyOrderChanged } from '../tracking/notify.js';
-import { etaConfigFromEnv } from '../tracking/snapshot.service.js';
-import { travelMinutes } from '../tracking/eta.js';
 import { dispatchRetryDelayMs } from './backoff.js';
 import { findNearbyFreshRiders, type NearbyRider } from './candidates.js';
+import {
+  lockPartnerOrder,
+  readReservationBlockers,
+  reserveFirstRider,
+  type OrderToOffer,
+} from './reservation.js';
+import {
+  BATCH_TRIED,
+  planDispatch,
+  zoneMarginKm,
+  type BatchPlan,
+  type DispatchPlan,
+  type Ranking,
+} from './selection.js';
 
 export const DISPATCH_CONSUMER_NAME = 'tomato-dispatch';
 
 const CONTENTION_RETRY_MS = 1000;
+/** When the only free riders are kept for their own zone. Not counted. The next search takes them. */
+const HELD_RETRY_MS = 5000;
 /** Such a retry is not counted: without Redis or an API, no rider can be found. */
 const OUTAGE_RETRY_MS = 10_000;
-/**
- * Offers one rider can get for an order before an operator queues it again. Without a limit, a few
- * riders who ignore offers would keep an order circling for ever once their cooldown ends.
- */
-const MAX_OFFERS_PER_RIDER = 3;
-
 type OrderState = {
   status: string;
   payment_status: string;
@@ -32,7 +41,11 @@ type OrderState = {
   assigned_rider_id: string | null;
 };
 
-type LockedOrder = OrderState & { dispatch_round: number; dispatch_attempt_count: number };
+type LockedOrder = OrderState & {
+  dispatch_round: number;
+  dispatch_attempt_count: number;
+  next_dispatch_at: Date | null;
+};
 
 type DispatchInput = {
   prisma: PrismaClient;
@@ -40,6 +53,8 @@ type DispatchInput = {
   orderId: string;
   /** Kafka event being handled. Recorded in the same transaction, so a replay changes nothing. */
   eventId?: string;
+  /** `retry_at` of that event: the retry it stands for. Missing for an immediate request. */
+  retryAt?: string;
 };
 
 function isDispatchable(order: OrderState | undefined): order is OrderState {
@@ -53,6 +68,18 @@ function isDispatchable(order: OrderState | undefined): order is OrderState {
 }
 
 /**
+ * The order has moved on since this delayed retry was written, for example because it was offered as the
+ * partner of another order. Whatever changed `next_dispatch_at` wrote an event of its own if the
+ * order still needs one, so following this one too would start a second chain of retries.
+ */
+function isSuperseded(order: LockedOrder, options: DispatchInput): boolean {
+  return (
+    options.retryAt !== undefined &&
+    order.next_dispatch_at?.getTime() !== Date.parse(options.retryAt)
+  );
+}
+
+/**
  * Locks the order, then checks that it still needs a rider and that this event is new. Returns
  * null when there is nothing to do.
  */
@@ -62,13 +89,13 @@ async function lockOrderForDispatch(
 ): Promise<LockedOrder | null> {
   const rows = await tx.$queryRaw<LockedOrder[]>`
     SELECT status::text, payment_status::text, dispatch_status::text, assigned_rider_id,
-      dispatch_round, dispatch_attempt_count
+      dispatch_round, dispatch_attempt_count, next_dispatch_at
     FROM orders
     WHERE id = ${options.orderId}::uuid
     FOR UPDATE
   `;
   const order = rows[0];
-  if (!isDispatchable(order)) {
+  if (!order || !isDispatchable(order) || isSuperseded(order, options)) {
     return null;
   }
   if (options.eventId) {
@@ -82,105 +109,6 @@ async function lockOrderForDispatch(
     }
   }
   return order;
-}
-
-/** This order may be offered to rider `r` now. */
-function mayReceiveOffer(options: DispatchInput & { round: number }): Prisma.Sql {
-  return Prisma.sql`
-    r.is_active AND u.is_active AND r.active_load < r.capacity
-    AND NOT EXISTS (
-      SELECT 1 FROM offers recent
-      WHERE recent.order_id = ${options.orderId}::uuid
-        AND recent.rider_id = r.user_id
-        AND recent.created_at >
-          clock_timestamp() - (${options.env.DISPATCH_RIDER_COOLDOWN_SECONDS} * INTERVAL '1 second')
-    )
-    AND (
-      SELECT COUNT(*) FROM offers earlier
-      WHERE earlier.order_id = ${options.orderId}::uuid
-        AND earlier.rider_id = r.user_id
-        AND earlier.dispatch_round = ${options.round}
-    ) < ${MAX_OFFERS_PER_RIDER}`;
-}
-
-/**
- * Reserves one slot on the nearest free rider and creates the offer, in one statement, so the
- * number of full riders nearby does not matter and at most one rider row is locked. The caller
- * holds the order lock.
- */
-async function reserveNearestRider(
-  tx: Prisma.TransactionClient,
-  options: DispatchInput & {
-    offerId: string;
-    round: number;
-    riders: NearbyRider[];
-    wait: boolean;
-  },
-): Promise<string | null> {
-  // First pass over riders another transaction is changing right now. If only those are left, the
-  // second call waits for the nearest one, whose free slot the UPDATE then checks again.
-  const lock = options.wait ? Prisma.empty : Prisma.sql`FOR UPDATE OF r SKIP LOCKED`;
-  const rows = await tx.$queryRaw<Array<{ rider_id: string }>>`
-    WITH nearest AS (
-      SELECT r.user_id, candidate.travel_minutes
-      FROM unnest(
-        ${options.riders.map((rider) => rider.id)}::uuid[],
-        ${options.riders.map((rider) => travelMinutes(rider.distanceKm, etaConfigFromEnv(options.env)))}::float8[]
-      ) WITH ORDINALITY AS candidate(rider_id, travel_minutes, position)
-      INNER JOIN riders r ON r.user_id = candidate.rider_id
-      INNER JOIN users u ON u.id = r.user_id
-      WHERE ${mayReceiveOffer(options)}
-        AND NOT EXISTS (
-          SELECT 1 FROM offers active
-          WHERE active.order_id = ${options.orderId}::uuid
-            AND active.status IN ('PENDING', 'ACCEPTED')
-        )
-      ORDER BY candidate.position
-      LIMIT 1
-      ${lock}
-    ), reserved AS (
-      UPDATE riders
-      SET active_load = active_load + 1
-      WHERE user_id = (SELECT user_id FROM nearest)
-        AND is_active
-        AND active_load < capacity
-      RETURNING user_id
-    )
-    INSERT INTO offers (
-      id, order_id, rider_id, dispatch_round, status, created_at, expires_at,
-      pickup_travel_minutes
-    )
-    SELECT ${options.offerId}::uuid, ${options.orderId}::uuid, reserved.user_id, ${options.round},
-      'PENDING', clock.now, clock.now + (${options.env.OFFER_TTL_SECONDS} * INTERVAL '1 second'),
-      (SELECT travel_minutes FROM nearest)
-    FROM reserved, (SELECT clock_timestamp() AS now) AS clock
-    RETURNING rider_id
-  `;
-  return rows[0]?.rider_id ?? null;
-}
-
-/** Tells apart "nobody is free", "someone took the slot first" and "already offered". */
-async function readReservationBlockers(
-  tx: Prisma.TransactionClient,
-  options: DispatchInput & { round: number; riders: NearbyRider[] },
-): Promise<{ hasActiveOffer: boolean; hasFreeRider: boolean }> {
-  const rows = await tx.$queryRaw<Array<{ has_active_offer: boolean; has_free_rider: boolean }>>`
-    SELECT
-      EXISTS (
-        SELECT 1 FROM offers
-        WHERE order_id = ${options.orderId}::uuid AND status IN ('PENDING', 'ACCEPTED')
-      ) AS has_active_offer,
-      EXISTS (
-        SELECT 1 FROM riders r
-        INNER JOIN users u ON u.id = r.user_id
-        WHERE r.user_id = ANY(${options.riders.map((rider) => rider.id)}::uuid[])
-          AND ${mayReceiveOffer(options)}
-      ) AS has_free_rider
-  `;
-  return {
-    hasActiveOffer: rows[0]?.has_active_offer ?? false,
-    hasFreeRider: rows[0]?.has_free_rider ?? false,
-  };
 }
 
 /**
@@ -225,7 +153,7 @@ async function scheduleRetry(
   await insertOutboxEvent(tx, {
     aggregateId: orderId,
     eventType: 'dispatch.requested',
-    payload: { order_id: orderId },
+    payload: { order_id: orderId, retry_at: availableAt.toISOString() },
     availableAt,
   });
   return false;
@@ -266,15 +194,146 @@ export async function deferDispatch(
   }
 }
 
+type Reservation = {
+  riderId: string;
+  ranking: Ranking;
+  /** In the order of pickup. */
+  orders: Array<OrderToOffer & { correlationId?: string }>;
+  batch: { id: string; plan: BatchPlan } | null;
+};
+
+/** Reserves one rider for this order and a partner, or does nothing. */
+async function reserveBatch(
+  tx: Prisma.TransactionClient,
+  options: { env: Env; own: OrderToOffer; batches: BatchPlan[] },
+): Promise<Reservation | null> {
+  const partner = await lockPartnerOrder(
+    tx,
+    options.batches.map((plan) => plan.partnerId),
+  );
+  const plan = options.batches.find((candidate) => candidate.partnerId === partner?.id);
+  if (!partner || !plan) {
+    return null;
+  }
+  const members: Reservation['orders'] = [
+    options.own,
+    {
+      orderId: partner.id,
+      offerId: randomUUID(),
+      round: partner.dispatch_round,
+      extraPickupKm: 0,
+      correlationId: partner.correlation_id ?? undefined,
+    },
+  ];
+  const orders = plan.route.pickupOrder.map((index, position) => ({
+    ...members[index]!,
+    extraPickupKm: position === 0 ? 0 : plan.betweenPickupsKm,
+  }));
+  const id = randomUUID();
+  const riderId = await reserveFirstRider(tx, {
+    env: options.env,
+    orders,
+    batchId: id,
+    riders: plan.riders,
+    wait: false,
+  });
+  return riderId ? { riderId, ranking: plan, orders, batch: { id, plan } } : null;
+}
+
+const round = (value: number): number => Math.round(value * 1000) / 1000;
+
+/** Why this rider was chosen. For logs and order events only; no API returns it. */
+function explainSelection(
+  { riderId, ranking, batch }: Reservation,
+  plan: DispatchPlan,
+): Record<string, unknown> {
+  const rider = ranking.riders.find((candidate) => candidate.id === riderId);
+  const { orderZone } = ranking;
+  return {
+    // To the first pickup, which in a batch can be the other order's.
+    distance_km: round(rider?.distanceKm ?? 0),
+    surge_penalty_km: round(rider?.surgePenaltyKm ?? 0),
+    score_km: round(rider?.scoreKm ?? 0),
+    rider_load: rider?.load ?? null,
+    rider_capacity: rider?.capacity ?? null,
+    rider_zone: {
+      id: rider?.zone,
+      waiting_orders: rider?.zoneOrders,
+      free_slots: rider?.zoneFreeSlots,
+      pressure: round(rider?.zonePressure ?? 0),
+    },
+    order_zone: {
+      id: orderZone.zone,
+      waiting_orders: orderZone.orders,
+      free_slots: orderZone.freeSlots,
+      pressure: round(orderZone.pressure),
+    },
+    candidates: ranking.riders.length,
+    held_riders: plan.heldRiders,
+    ...(batch && {
+      batch: {
+        id: batch.id,
+        route_km: round(batch.plan.route.routeKm),
+        saved_km: round(batch.plan.route.savedKm),
+        detour_km: round(batch.plan.route.detourKm),
+      },
+    }),
+  };
+}
+
+async function recordOffers(
+  tx: Prisma.TransactionClient,
+  reservation: Reservation,
+  selection: Record<string, unknown>,
+): Promise<void> {
+  for (const [index, { orderId, offerId, correlationId }] of reservation.orders.entries()) {
+    const offer = { offer_id: offerId, rider_id: reservation.riderId };
+    await tx.order.updateMany({
+      where: { id: orderId },
+      data: { dispatchStatus: 'QUEUED', nextDispatchAt: null },
+    });
+    await insertOrderEvent(tx, {
+      orderId,
+      eventType: 'dispatch.offer_created',
+      payload: {
+        ...offer,
+        selection: reservation.batch ? { ...selection, batch_position: index + 1 } : selection,
+      },
+    });
+    await insertOutboxEvent(tx, {
+      aggregateId: orderId,
+      eventType: 'dispatch.offer_created',
+      payload: { order_id: orderId, ...offer },
+      correlationId,
+    });
+  }
+}
+
 export async function handleDispatchRequested(
   options: DispatchInput & { redis: Redis },
 ): Promise<void> {
   const { prisma, env, orderId } = options;
   const [order] = await prisma.$queryRaw<
-    Array<OrderState & { lat: number; lng: number; handled: boolean }>
+    Array<
+      OrderState & {
+        dispatch_attempt_count: number;
+        lat: number;
+        lng: number;
+        delivery_lat: number;
+        delivery_lng: number;
+        batch_tried: boolean;
+        offered_before: boolean;
+        handled: boolean;
+      }
+    >
   >`
     SELECT o.status::text, o.payment_status::text, o.dispatch_status::text,
-      o.assigned_rider_id, r.lat, r.lng,
+      o.assigned_rider_id, o.dispatch_attempt_count, r.lat, r.lng, o.delivery_lat, o.delivery_lng,
+      ${BATCH_TRIED} AS batch_tried,
+      EXISTS (
+        SELECT 1 FROM offers earlier
+        WHERE earlier.order_id = o.id AND earlier.dispatch_round = o.dispatch_round
+      ) AS offered_before,
       EXISTS (
         SELECT 1 FROM offers
         WHERE order_id = o.id AND status IN ('PENDING', 'ACCEPTED')
@@ -297,7 +356,7 @@ export async function handleDispatchRequested(
       redis: options.redis,
       restaurantLat: order.lat,
       restaurantLng: order.lng,
-      radiusKm: env.DISPATCH_RADIUS_KM,
+      radiusKm: env.DISPATCH_RADIUS_KM + zoneMarginKm(env),
       offlineSeconds: env.RIDER_OFFLINE_SECONDS,
     });
     apiSilent = await isApiSilent(options.redis);
@@ -307,62 +366,122 @@ export async function handleDispatchRequested(
     return;
   }
 
-  const gaveUp = await withTransactionRetry('dispatch.reserve', () =>
-    prisma.$transaction(async (tx) => {
-      const locked = await lockOrderForDispatch(tx, options);
-      if (!locked) {
-        return false;
-      }
+  // An order leaves riders to another zone on the first search of a round only. A search without a
+  // result changes the status, and an offer that ended leaves its row, so neither starts this again.
+  const firstSearch =
+    order.dispatch_status === 'QUEUED' &&
+    order.dispatch_attempt_count === 0 &&
+    !order.offered_before;
+  // Read before the transaction, so that a failure can fall back and no lock is held meanwhile.
+  // The plan only sorts riders and partners. The reservation checks every rule again.
+  const plan = await planDispatch({
+    prisma,
+    env,
+    orderId,
+    trip: {
+      pickup: { lat: order.lat, lng: order.lng },
+      delivery: { lat: order.delivery_lat, lng: order.delivery_lng },
+    },
+    riders,
+    firstSearch,
+    mayBatch: !order.batch_tried,
+  });
 
-      const offerId = randomUUID();
-      const reservation = { ...options, offerId, round: locked.dispatch_round, riders };
-      let riderId = riders.length
-        ? await reserveNearestRider(tx, { ...reservation, wait: false })
-        : null;
-      let hasFreeRider = false;
-      if (!riderId) {
-        const blockers = await readReservationBlockers(tx, reservation);
-        if (blockers.hasActiveOffer) {
-          return false;
+  const reserve = async (
+    batches: BatchPlan[],
+  ): Promise<{
+    gaveUp: boolean;
+    made: Reservation | null;
+    retrying?: boolean;
+    selection?: Record<string, unknown>;
+  }> =>
+    await withTransactionRetry('dispatch.reserve', () =>
+      prisma.$transaction(async (tx) => {
+        const nothing = { gaveUp: false, made: null };
+        const locked = await lockOrderForDispatch(tx, options);
+        if (!locked) {
+          return nothing;
         }
-        hasFreeRider = blockers.hasFreeRider;
-        if (hasFreeRider) {
-          riderId = await reserveNearestRider(tx, { ...reservation, wait: true });
+        const own = {
+          orderId,
+          offerId: randomUUID(),
+          round: locked.dispatch_round,
+          extraPickupKm: 0,
+        };
+        let made = batches.length ? await reserveBatch(tx, { env, own, batches }) : null;
+        let hasFreeRider = false;
+        if (!made) {
+          const candidates = plan.single.riders;
+          const alone = { env, orders: [own], batchId: null, riders: candidates };
+          let riderId = candidates.length
+            ? await reserveFirstRider(tx, { ...alone, wait: false })
+            : null;
+          if (!riderId) {
+            const blockers = await readReservationBlockers(tx, { ...own, env, riders: candidates });
+            if (blockers.hasActiveOffer) {
+              return nothing;
+            }
+            hasFreeRider = blockers.hasFreeRider;
+            if (hasFreeRider) {
+              riderId = await reserveFirstRider(tx, { ...alone, wait: true });
+            }
+          }
+          made = riderId ? { riderId, ranking: plan.single, orders: [own], batch: null } : null;
         }
-      }
 
-      if (!riderId) {
-        return await scheduleRetry(tx, {
-          ...options,
-          order: locked,
-          // Losing a race for the last slot says nothing about the next free rider.
-          uncountedDelayMs: hasFreeRider
-            ? CONTENTION_RETRY_MS
-            : apiSilent
-              ? OUTAGE_RETRY_MS
-              : undefined,
-        });
-      }
+        if (!made) {
+          const gaveUp = await scheduleRetry(tx, {
+            ...options,
+            order: locked,
+            // Losing a race for the last slot says nothing about the next free rider.
+            uncountedDelayMs: hasFreeRider
+              ? CONTENTION_RETRY_MS
+              : apiSilent
+                ? OUTAGE_RETRY_MS
+                : plan.heldRiders > 0
+                  ? HELD_RETRY_MS
+                  : undefined,
+          });
+          return { gaveUp, made: null, retrying: !gaveUp };
+        }
+        const selection = explainSelection(made, plan);
+        await recordOffers(tx, made, selection);
+        return { gaveUp: false, made, selection };
+      }, DISPATCH_TRANSACTION_OPTIONS),
+    );
 
-      await tx.order.updateMany({
-        where: { id: orderId },
-        data: { dispatchStatus: 'QUEUED', nextDispatchAt: null },
-      });
-      await insertOrderEvent(tx, {
-        orderId,
-        eventType: 'dispatch.offer_created',
-        payload: { offer_id: offerId, rider_id: riderId },
-      });
-      await insertOutboxEvent(tx, {
-        aggregateId: orderId,
-        eventType: 'dispatch.offer_created',
-        payload: { order_id: orderId, offer_id: offerId, rider_id: riderId },
-      });
-      return false;
-    }, DISPATCH_TRANSACTION_OPTIONS),
-  );
+  let result: Awaited<ReturnType<typeof reserve>>;
+  try {
+    result = await reserve(plan.batches);
+  } catch (error: unknown) {
+    if (plan.batches.length === 0 || isDependencyUnavailable(error)) {
+      throw error;
+    }
+    // A problem with the partner must not cost this order an attempt.
+    getLogger().error({ err: error, order_id: orderId }, 'Batch failed; offering the order alone');
+    result = await reserve([]);
+  }
+
+  const { made } = result;
+  if (made) {
+    const orderIds = made.orders.map((member) => member.orderId);
+    getLogger().info(
+      { order_id: orderId, order_ids: orderIds, rider_id: made.riderId, ...result.selection },
+      'Dispatch: rider selected',
+    );
+    orderIds.forEach((id) => {
+      notifyOrderChanged(options.redis, id);
+    });
+    return;
+  }
+  if (result.retrying && plan.heldRiders > 0) {
+    getLogger().info(
+      { order_id: orderId, held_riders: plan.heldRiders },
+      'Dispatch: no rider yet; nearby riders are kept for orders in their own zone',
+    );
+  }
   notifyOrderChanged(options.redis, orderId);
-  if (gaveUp) {
+  if (result.gaveUp) {
     alertOperations(orderId, 'DISPATCH_EXHAUSTED');
   }
 }

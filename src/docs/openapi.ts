@@ -294,8 +294,9 @@ export const openApiDocument: OpenApiDocument = {
     '/api/riders/{id}/offers': {
       get: {
         tags: ['Riders'],
-        summary: 'List pending, unexpired offers',
-        description: 'Role: RIDER, own ID only.',
+        summary: 'List offers to answer',
+        description:
+          'Role: RIDER, own ID only. Two orders on one route may be offered together, as two entries. After one of them is accepted, the other stays listed until it is answered.',
         security: bearer,
         parameters: [pathId('id', 'Rider ID')],
         responses: {
@@ -308,7 +309,8 @@ export const openApiDocument: OpenApiDocument = {
       post: {
         tags: ['Riders'],
         summary: 'Accept an offer',
-        description: 'Role: RIDER, own ID only. Repeating a successful accept is safe.',
+        description:
+          'Role: RIDER, own ID only. Repeating a successful accept is safe. For two orders offered together, accepting one assigns both.',
         security: bearer,
         parameters: [pathId('id', 'Rider ID'), pathId('offerId', 'Offer ID')],
         responses: {
@@ -322,7 +324,8 @@ export const openApiDocument: OpenApiDocument = {
       post: {
         tags: ['Riders'],
         summary: 'Reject an offer',
-        description: 'Role: RIDER, own ID only.',
+        description:
+          'Role: RIDER, own ID only. While both are pending, two orders offered together are rejected together. If the other one was accepted, only this order is given back.',
         security: bearer,
         parameters: [pathId('id', 'Rider ID'), pathId('offerId', 'Offer ID')],
         responses: {

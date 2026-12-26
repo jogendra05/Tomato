@@ -19,6 +19,12 @@ export function createRiderOfferRouter(options: {
 }): Router {
   const router = Router();
   const auth = authenticate(options.env);
+  const { redis } = options;
+  const notify = (orderId: string): void => {
+    if (redis) {
+      notifyOrderChanged(redis, orderId);
+    }
+  };
 
   router.get(
     '/:id/offers',
@@ -46,10 +52,7 @@ export function createRiderOfferRouter(options: {
       }
       const riderId = riderIdSchema.parse(req.params.id);
       const offerId = offerIdSchema.parse(req.params.offerId);
-      const result = await acceptRiderOffer(options.prisma, riderId, offerId);
-      if (options.redis) {
-        notifyOrderChanged(options.redis, result.order_id);
-      }
+      const result = await acceptRiderOffer(options.prisma, riderId, offerId, notify);
       res.status(200).json(result);
     }),
   );
@@ -65,7 +68,7 @@ export function createRiderOfferRouter(options: {
       }
       const riderId = riderIdSchema.parse(req.params.id);
       const offerId = offerIdSchema.parse(req.params.offerId);
-      const result = await rejectRiderOffer(options.prisma, riderId, offerId);
+      const result = await rejectRiderOffer(options.prisma, riderId, offerId, notify);
       res.status(200).json(result);
     }),
   );

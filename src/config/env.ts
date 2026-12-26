@@ -76,6 +76,17 @@ export const envSchema = z
     DISPATCH_RIDER_COOLDOWN_SECONDS: positiveInt.default(180),
     // Orders dispatched at once. Each holds one worker database connection while it reserves.
     DISPATCH_CONCURRENCY: positiveInt.default(2),
+    // Two waiting orders whose routes fit may go to one rider as a batch. A meal may travel at most
+    // this many extra kilometres, in a straight line, because of the other order.
+    DISPATCH_BATCHING_ENABLED: booleanFromEnv.default(true),
+    DISPATCH_BATCH_MAX_DETOUR_KM: z.coerce.number().nonnegative().default(2),
+    // Riders are kept for zones with many waiting orders and few free riders. The settings only
+    // scale the effect; demand and supply are counted for every dispatch.
+    SURGE_ENABLED: booleanFromEnv.default(true),
+    SURGE_ZONE_KM: positiveNumber.default(2),
+    SURGE_WEIGHT_KM: z.coerce.number().nonnegative().default(0.5),
+    SURGE_MAX_PENALTY_KM: z.coerce.number().nonnegative().default(2),
+    SURGE_PRESSURE_TOLERANCE: z.coerce.number().nonnegative().default(1),
     // Kafka partitions the tracking relay handles at once. Each uses one connection for one read.
     TRACKING_CONCURRENCY: positiveInt.default(3),
     OFFER_EXPIRY_POLL_MS: positiveInt.default(1500),

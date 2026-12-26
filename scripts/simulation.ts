@@ -18,6 +18,24 @@ export type SimulationOptions = {
   /** Time a rider takes to the restaurant, and again to the customer. */
   travelMs: number;
   maxTrackingP95Ms: number;
+  scenario?: Partial<ScenarioOptions>;
+};
+
+/** Makes the workload less uniform. The defaults leave it exactly as it is without a scenario. */
+export type ScenarioOptions = {
+  /** Areas 3 km apart, each with an equal share of the riders, restaurants and customers. */
+  zones: number;
+  /** Share of all orders placed in the first area. The others share the rest equally. */
+  hotPercent: number;
+  /** Customers live up to this far from the usual address, in every direction. */
+  spreadKm: number;
+  /** Riders reject, or leave unanswered, this share of the offer lists they receive. */
+  rejectPercent: number;
+  ignorePercent: number;
+  /** Riders decide about every offer on its own instead of about the whole list. */
+  decideEach: boolean;
+  /** Restaurants try to cancel this share of the orders shortly after READY. */
+  cancelPercent: number;
 };
 
 export type Percentiles = { count: number; p50: number; p95: number; p99: number; max: number };
@@ -56,6 +74,17 @@ export type SimulationReport = {
   };
   first_offer_ms: Percentiles;
   request_ms: Percentiles;
+  /** What the scenario did. Missing if none was asked for. */
+  scenario?: {
+    cancelled: number;
+    offers_accepted: number;
+    offers_rejected: number;
+    offers_ignored: number;
+    /** Granted cancellations whose order or stream did not end as cancelled. */
+    cancellations_undone: number;
+    /** Offers accepted although the order was already cancelled. */
+    accepted_after_cancel: number;
+  };
   /** Failed requests by operation, HTTP status and error code. */
   errors: Record<string, number>;
   duration_ms: number;
@@ -74,11 +103,17 @@ type TrackedOrder = {
   deliverySentAtMs: number | null;
   reached: Set<'paid' | 'accepted' | 'ready' | 'picked_up'>;
   failed: boolean;
+  /** The restaurant asked for a cancellation, and then: it was granted. */
+  cancelling: boolean;
+  cancelled: boolean;
+  /** Set while the rider who accepted it still carries it. */
+  holder: Set<string> | null;
   finalStatus: string | null;
   finalRiderId: string | null;
   stream: {
     lastSequence: number;
     sawDeliveredAtMs: number | null;
+    sawCancelled: boolean;
     closed: boolean;
     task: Promise<void>;
   } | null;
@@ -86,6 +121,17 @@ type TrackedOrder = {
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const NEAR = { lat: 19.076, lng: 72.8777 };
+const KM_PER_DEGREE = 111.32;
+const ZONE_DISTANCE_KM = 3;
+
+/** Repeatable random numbers, so that two runs place the same orders. */
+function seededRandom(seed: number): () => number {
+  let state = seed;
+  return () => {
+    state = (state * 1_664_525 + 1_013_904_223) % 4_294_967_296;
+    return state / 4_294_967_296;
+  };
+}
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {
@@ -112,8 +158,9 @@ export function findViolations(
     }
   };
   require(orders.requested > 0, 'no orders were requested');
+  const expected = orders.requested - (report.scenario?.cancelled ?? 0);
   require(orders.delivered ===
-    orders.requested, `${orders.delivered} of ${orders.requested} orders were delivered`);
+    expected, `${orders.delivered} of ${expected} orders were delivered`);
   require(orders.failed === 0, `${orders.failed} orders failed`);
   require(orders.pending === 0, `${orders.pending} orders did not finish in time`);
   require(report.duplicate_assignments ===
@@ -127,12 +174,16 @@ export function findViolations(
   require(tracking.closed_by_server ===
     orders.delivered, `${tracking.closed_by_server} of ${orders.delivered} streams were closed after the delivery`);
   require(orders.delivered === 0 || tracking.locations > 0, 'customers never saw a rider location');
+  const { cancellations_undone: undone = 0, accepted_after_cancel: late = 0 } =
+    report.scenario ?? {};
+  require(undone === 0, `${undone} cancelled orders or their streams did not end as cancelled`);
+  require(late === 0, `${late} offers were accepted after the order was cancelled`);
   const outages = Object.entries(report.errors)
     .filter(([key]) => !/: HTTP 4\d\d/.test(key))
     .reduce((total, [, count]) => total + count, 0);
   require(outages === 0, `${outages} requests got a server error or no response`);
   require(tracking.locations_after_end ===
-    0, `${tracking.locations_after_end} rider locations were sent after the delivery`);
+    0, `${tracking.locations_after_end} rider locations were sent after the delivery or cancellation`);
   require(tracking.repeated_or_backward ===
     0, `${tracking.repeated_or_backward} status updates were repeated or went backward`);
   require(tracking.delivered_update_ms.p95 <=
@@ -151,7 +202,21 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
   let locations = 0;
   let locationsAfterEnd = 0;
   let repeatedOrBackward = 0;
+  let cancelledOrders = 0;
+  let acceptedAfterCancel = 0;
+  const answers = { accepted: 0, rejected: 0, ignored: 0 };
   let stopping = false;
+  const scenario: ScenarioOptions = {
+    zones: 1,
+    hotPercent: 0,
+    spreadKm: 0,
+    rejectPercent: 0,
+    ignorePercent: 0,
+    decideEach: false,
+    cancelPercent: 0,
+    ...options.scenario,
+  };
+  const random = seededRandom(20_261_226);
   const stopController = new AbortController();
 
   const countError = (operation: string, detail: string): void => {
@@ -192,31 +257,48 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
     return result;
   };
 
-  const actorsResponse = await call('create actors', '/api/eval/actors', {
-    body: JSON.stringify({
-      riders: options.riders,
-      restaurants: options.restaurants,
-      customers: options.customers,
-      near: NEAR,
-      rider_capacity: options.capacity,
-    }),
-  });
-  if (actorsResponse.status !== 200) {
-    throw new Error(
-      `Could not create actors (HTTP ${actorsResponse.status}). Is the API running with EVAL_ACTORS_ENABLED=true?`,
+  type Area = {
+    near: { lat: number; lng: number };
+    riders: Actor[];
+    customers: Actor[];
+    menus: Array<{ restaurant: Actor; itemId: string }>;
+  };
+  const share = (total: number, index: number): number =>
+    Math.floor(total / scenario.zones) + (index < total % scenario.zones ? 1 : 0);
+
+  const createArea = async (index: number): Promise<Area> => {
+    const near = { lat: NEAR.lat + (index * ZONE_DISTANCE_KM) / KM_PER_DEGREE, lng: NEAR.lng };
+    const response = await call('create actors', '/api/eval/actors', {
+      body: JSON.stringify({
+        riders: share(options.riders, index),
+        restaurants: share(options.restaurants, index),
+        customers: share(options.customers, index),
+        near,
+        rider_capacity: options.capacity,
+      }),
+    });
+    if (response.status !== 200) {
+      throw new Error(
+        `Could not create actors (HTTP ${response.status}). Is the API running with EVAL_ACTORS_ENABLED=true?`,
+      );
+    }
+    const actors = response.body as Record<'riders' | 'restaurants' | 'customers', Actor[]>;
+    const menus = await Promise.all(
+      actors.restaurants.map(async (restaurant) => {
+        const menu = await call('read menu', `/api/restaurants/${restaurant.id}/menu`);
+        const item = (menu.body as { items?: Array<{ id: string }> } | null)?.items?.[0];
+        if (!item) {
+          throw new Error(`Restaurant ${restaurant.id} has no menu`);
+        }
+        return { restaurant, itemId: item.id };
+      }),
     );
+    return { near, riders: actors.riders, customers: actors.customers, menus };
+  };
+  const areas: Area[] = [];
+  for (let index = 0; index < scenario.zones; index += 1) {
+    areas.push(await createArea(index));
   }
-  const actors = actorsResponse.body as Record<'riders' | 'restaurants' | 'customers', Actor[]>;
-  const menus = await Promise.all(
-    actors.restaurants.map(async (restaurant) => {
-      const menu = await call('read menu', `/api/restaurants/${restaurant.id}/menu`);
-      const item = (menu.body as { items?: Array<{ id: string }> } | null)?.items?.[0];
-      if (!item) {
-        throw new Error(`Restaurant ${restaurant.id} has no menu`);
-      }
-      return { restaurant, itemId: item.id };
-    }),
-  );
 
   const readEvent = (order: TrackedOrder, block: string): void => {
     const event = /^event: ?(.*)$/m.exec(block)?.[1];
@@ -232,7 +314,12 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
     };
     if (event === 'location' || (event === 'snapshot' && payload.rider_location)) {
       locations += 1;
-      if (stream.sawDeliveredAtMs !== null || payload.status === 'DELIVERED') {
+      if (
+        stream.sawDeliveredAtMs !== null ||
+        stream.sawCancelled ||
+        payload.status === 'DELIVERED' ||
+        payload.status === 'CANCELLED'
+      ) {
         locationsAfterEnd += 1;
       }
     }
@@ -244,6 +331,9 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
     }
     if ((event === 'status' || event === 'snapshot') && payload.status === 'DELIVERED') {
       stream.sawDeliveredAtMs ??= Date.now();
+    }
+    if ((event === 'status' || event === 'snapshot') && payload.status === 'CANCELLED') {
+      stream.sawCancelled = true;
     }
   };
 
@@ -277,7 +367,7 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
             readEvent(order, block);
           });
         }
-        stream.closed = stream.sawDeliveredAtMs !== null;
+        stream.closed = stream.sawDeliveredAtMs !== null || stream.sawCancelled;
       } catch (error: unknown) {
         if (!stopping) {
           countError('track', error instanceof Error ? error.name : 'unknown error');
@@ -287,15 +377,20 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
   };
 
   const placeOrder = async (index: number): Promise<void> => {
-    const customer = actors.customers[index % actors.customers.length]!;
-    const { restaurant, itemId } = menus[index % menus.length]!;
+    const { area, offset, cancels } = plans[index]!;
+    const customer = area.customers[index % area.customers.length]!;
+    const { restaurant, itemId } = area.menus[index % area.menus.length]!;
     const created = await call('create order', '/api/orders', {
       token: customer.token,
       headers: { 'Idempotency-Key': `sim-${randomUUID()}` },
       body: JSON.stringify({
         restaurant_id: restaurant.id,
         items: [{ menu_item_id: itemId, quantity: 1 }],
-        delivery_address: { line1: 'Simulator Road', lat: NEAR.lat + 0.01, lng: NEAR.lng },
+        delivery_address: {
+          line1: 'Simulator Road',
+          lat: area.near.lat + 0.01 + offset.lat,
+          lng: area.near.lng + offset.lng,
+        },
       }),
     });
     if (created.status !== 200) {
@@ -312,6 +407,9 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
       deliverySentAtMs: null,
       reached: new Set(),
       failed: false,
+      cancelling: false,
+      cancelled: false,
+      holder: null,
       finalStatus: null,
       finalRiderId: null,
       stream: null,
@@ -320,6 +418,7 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
     order.stream = {
       lastSequence: 0,
       sawDeliveredAtMs: null,
+      sawCancelled: false,
       closed: false,
       task: Promise.resolve(),
     };
@@ -361,6 +460,27 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
       }
       order.reached.add(stage);
     }
+    if (cancels !== null) {
+      await sleep(cancels.afterMs);
+      // The server frees the rider's place before this response arrives.
+      order.cancelling = true;
+      order.holder?.delete(id);
+      const response = await call('set CANCELLED', `/api/orders/${id}/status`, {
+        token: restaurant.token,
+        body: JSON.stringify({ status: 'CANCELLED', reason: 'Simulated cancellation' }),
+      });
+      order.cancelling = false;
+      if (response.status === 200) {
+        order.cancelled = true;
+        cancelledOrders += 1;
+      } else if (order.deliverySentAtMs === null) {
+        // Refused, so its place was never free.
+        order.holder?.add(id);
+        if ((order.holder?.size ?? 0) > options.capacity) {
+          capacityViolations += 1;
+        }
+      }
+    }
   };
 
   const deliver = async (order: TrackedOrder, rider: Actor, held: Set<string>): Promise<void> => {
@@ -370,7 +490,7 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
       body: JSON.stringify({ status: 'PICKED_UP' }),
     });
     if (pickedUp.status !== 200) {
-      order.failed = true;
+      order.failed ||= !order.cancelled && !order.cancelling;
       return;
     }
     order.reached.add('picked_up');
@@ -385,9 +505,16 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
     order.failed ||= delivered.status !== 200;
   };
 
-  const runRider = async (rider: Actor, index: number): Promise<void> => {
+  const runRider = async (
+    rider: Actor,
+    index: number,
+    near: { lat: number; lng: number },
+  ): Promise<void> => {
     const held = new Set<string>();
     const trips: Promise<void>[] = [];
+    const ignored = new Set<string>();
+    const decide = seededRandom(index + 1);
+    decide();
     let sequence = 0;
     let nextPingAt = 0;
     while (!stopping) {
@@ -397,8 +524,8 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
         await call('ping', `/api/riders/${rider.id}/location`, {
           token: rider.token,
           body: JSON.stringify({
-            lat: NEAR.lat + index * 0.0001 + (sequence % 10) * 0.00001,
-            lng: NEAR.lng + index * 0.0001,
+            lat: near.lat + index * 0.0001 + (sequence % 10) * 0.00001,
+            lng: near.lng + index * 0.0001,
             sequence,
           }),
         });
@@ -406,15 +533,41 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
       const listed = await call('list offers', `/api/riders/${rider.id}/offers`, {
         token: rider.token,
       });
-      const offers =
+      const all =
         (listed.body as { offers?: Array<{ offer_id: string; order_id: string }> } | null)
           ?.offers ?? [];
+      const offers = all.filter((offer) => !ignored.has(offer.offer_id));
+      // One answer for the whole list, because offers that arrive together may belong together.
+      const choose = (): 'accept' | 'reject' | 'ignore' => {
+        const roll = decide() * 100;
+        if (roll < scenario.rejectPercent) {
+          return 'reject';
+        }
+        return roll < scenario.rejectPercent + scenario.ignorePercent ? 'ignore' : 'accept';
+      };
+      const common = offers.length > 0 ? choose() : 'accept';
       for (const offer of offers) {
         const order = orders.get(offer.order_id);
         if (!order) {
           continue;
         }
         order.offeredAtMs ??= Date.now();
+        const answer = scenario.decideEach ? choose() : common;
+        if (answer === 'ignore') {
+          ignored.add(offer.offer_id);
+          answers.ignored += 1;
+          continue;
+        }
+        if (answer === 'reject') {
+          const rejected = await call(
+            'reject offer',
+            `/api/riders/${rider.id}/offers/${offer.offer_id}/reject`,
+            { token: rider.token, method: 'POST' },
+          );
+          answers.rejected += rejected.status === 200 ? 1 : 0;
+          continue;
+        }
+        const wasCancelled = order.cancelled;
         const accepted = await call(
           'accept offer',
           `/api/riders/${rider.id}/offers/${offer.offer_id}/accept`,
@@ -423,8 +576,18 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
         if (accepted.status !== 200) {
           continue;
         }
+        answers.accepted += 1;
+        acceptedAfterCancel += wasCancelled ? 1 : 0;
         order.riders.add(rider.id);
-        held.add(order.id);
+        if (order.cancelled) {
+          continue;
+        }
+        order.holder = held;
+        // While a cancellation is on its way, its place may already be free again. If the
+        // cancellation is refused, the order is added then.
+        if (!order.cancelling) {
+          held.add(order.id);
+        }
         if (held.size > options.capacity) {
           capacityViolations += 1;
         }
@@ -436,9 +599,32 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
   };
 
   // Riders start at different moments, as real ones would.
-  const riderTasks = actors.riders.map(async (rider, index) => {
-    await sleep((index / actors.riders.length) * options.offerPollMs);
-    await runRider(rider, index);
+  const riderTasks = areas.flatMap((area) =>
+    area.riders.map(async (rider, index) => {
+      await sleep((index / area.riders.length) * options.offerPollMs);
+      await runRider(rider, index, area.near);
+    }),
+  );
+
+  // Decided before the first order, so that the workload does not depend on timing.
+  const plans = Array.from({ length: options.orders }, (_, index) => {
+    const hot = scenario.zones > 1 && random() * 100 < scenario.hotPercent;
+    const area =
+      scenario.hotPercent > 0 && scenario.zones > 1
+        ? areas[hot ? 0 : 1 + (index % (scenario.zones - 1))]!
+        : areas[index % areas.length]!;
+    const angle = random() * 2 * Math.PI;
+    const distance = (scenario.spreadKm * Math.sqrt(random())) / KM_PER_DEGREE;
+    const cancels =
+      random() * 100 < scenario.cancelPercent ? { afterMs: Math.floor(random() * 4000) } : null;
+    return {
+      area,
+      offset: {
+        lat: distance * Math.cos(angle),
+        lng: (distance * Math.sin(angle)) / Math.cos((area.near.lat * Math.PI) / 180),
+      },
+      cancels,
+    };
   });
 
   const arrivals: Promise<void>[] = [];
@@ -479,7 +665,7 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
   const count = (matches: (order: TrackedOrder) => boolean): number => all.filter(matches).length;
   const isDelivered = (order: TrackedOrder): boolean => order.finalStatus === 'DELIVERED';
   const didFail = (order: TrackedOrder): boolean =>
-    !isDelivered(order) && (order.failed || order.finalStatus === 'CANCELLED');
+    !isDelivered(order) && !order.cancelled && (order.failed || order.finalStatus === 'CANCELLED');
   const result = {
     orders: {
       requested: options.orders,
@@ -491,7 +677,7 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
       picked_up: count((order) => order.reached.has('picked_up')),
       delivered: count(isDelivered),
       failed: failedCreates + count(didFail),
-      pending: count((order) => !isDelivered(order) && !didFail(order)),
+      pending: count((order) => !isDelivered(order) && !didFail(order) && !order.cancelled),
     },
     duplicate_assignments: count((order) => order.riders.size > 1),
     capacity_violations: capacityViolations,
@@ -501,7 +687,9 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
     tracking: {
       streams: count((order) => order.stream !== null),
       saw_delivered: count((order) => order.stream?.sawDeliveredAtMs != null),
-      closed_by_server: count((order) => order.stream?.closed === true),
+      closed_by_server: count(
+        (order) => order.stream?.closed === true && order.stream.sawDeliveredAtMs !== null,
+      ),
       reconnects,
       locations,
       locations_after_end: locationsAfterEnd,
@@ -522,6 +710,22 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
       ),
     ),
     request_ms: percentiles(requestTimes),
+    ...(options.scenario
+      ? {
+          scenario: {
+            cancelled: cancelledOrders,
+            offers_accepted: answers.accepted,
+            offers_rejected: answers.rejected,
+            offers_ignored: answers.ignored,
+            cancellations_undone: count(
+              (order) =>
+                order.cancelled &&
+                (order.finalStatus !== 'CANCELLED' || order.stream?.closed !== true),
+            ),
+            accepted_after_cancel: acceptedAfterCancel,
+          },
+        }
+      : {}),
     errors,
     duration_ms: Date.now() - started,
   };

@@ -85,7 +85,7 @@ export async function readSupportReport(options: SupportToolOptions): Promise<Su
       restaurant: { select: { lat: true, lng: true } },
       offers: {
         where: { status: 'ACCEPTED' },
-        select: { acceptedAt: true, pickupTravelMinutes: true },
+        select: { acceptedAt: true, createdAt: true, pickupTravelMinutes: true },
       },
     },
   });
@@ -137,7 +137,8 @@ export async function readSupportReport(options: SupportToolOptions): Promise<Su
       acceptDeadlineAt: order.acceptDeadlineAt,
       acceptedAt: order.acceptedAt,
       readyAt: order.readyAt,
-      assignedAt: assignment?.acceptedAt ?? null,
+      // The second order of a batch has no time of acceptance until the rider answers it too.
+      assignedAt: assignment?.acceptedAt ?? assignment?.createdAt ?? null,
       pickedUpAt: order.pickedUpAt,
       lastSeenAgeSeconds: facts.last_seen_age_seconds,
       locationFresh,

@@ -27,7 +27,7 @@ export type EtaResult = {
   estimatedDeliveryAt: string | null;
 };
 
-const EARTH_RADIUS_KM = 6371;
+export const EARTH_RADIUS_KM = 6371;
 
 function toRadians(degrees: number): number {
   return (degrees * Math.PI) / 180;

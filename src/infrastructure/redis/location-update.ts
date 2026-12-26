@@ -1,4 +1,5 @@
 import type { Redis } from 'ioredis';
+import { toRedisGeoPosition } from '../../shared/geo/coordinates.js';
 import {
   RIDER_GEO_KEY,
   RIDER_LAST_SEEN_KEY,
@@ -30,7 +31,7 @@ end
 local time = redis.call('TIME')
 local nowMs = (tonumber(time[1]) * 1000) + math.floor(tonumber(time[2]) / 1000)
 
-redis.call('GEOADD', geoKey, lng, lat, riderId)
+redis.call('GEOADD', geoKey, ARGV[6], ARGV[5], riderId)
 redis.call('ZADD', lastSeenKey, nowMs, riderId)
 redis.call('HSET', locationKey, 'lat', lat, 'lng', lng, 'sequence', sequence, 'received_at_ms', string.format('%.0f', nowMs))
 
@@ -63,6 +64,7 @@ export async function applyLocationUpdate(
   redis: Redis,
   input: { riderId: string; lat: number; lng: number; sequence: number },
 ): Promise<LocationUpdateResult> {
+  const indexed = toRedisGeoPosition(input);
   const raw = await redis.eval(
     LOCATION_UPDATE_LUA,
     4,
@@ -74,6 +76,8 @@ export async function applyLocationUpdate(
     String(input.lat),
     String(input.lng),
     String(input.sequence),
+    String(indexed.lat),
+    String(indexed.lng),
   );
 
   if (!Array.isArray(raw) || raw.length < 1) {

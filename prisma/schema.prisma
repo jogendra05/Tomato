@@ -249,6 +249,13 @@ model Offer {
   rejectedAt             DateTime?   @map("rejected_at") @db.Timestamptz(6)
   reservationReleasedAt  DateTime?   @map("reservation_released_at") @db.Timestamptz(6)
   pickupTravelMinutes    Float?      @map("pickup_travel_minutes")
+  /// Two offers with the same value were made together, to one rider.
+  batchId                String?     @map("batch_id") @db.Uuid
+  /// Planned pickup order inside the batch, 1 or 2.
+  batchPosition          Int?        @map("batch_position") @db.SmallInt
+  /// Record of when the rider answered this offer of a batch. Null for single offers. Not used for
+  /// decisions: whether an answer is missing is decided by an empty acceptedAt.
+  confirmedAt            DateTime?   @map("confirmed_at") @db.Timestamptz(6)
 
   order Order @relation(fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   rider Rider @relation(fields: [riderId], references: [userId], onDelete: Restrict, onUpdate: Restrict)

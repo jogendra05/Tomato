@@ -55,6 +55,8 @@ export async function startDispatchConsumer(options: {
         env: options.env,
         orderId,
         eventId: envelope.event_id,
+        retryAt:
+          typeof envelope.payload.retry_at === 'string' ? envelope.payload.retry_at : undefined,
       };
       await runWithEventContext(trace, async () => {
         try {

@@ -14,6 +14,7 @@ import { POSTGRES_INT4_MAX } from '../../shared/database/limits.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import type { AuthPrincipal } from '../../shared/auth/types.js';
+import { UNCONFIRMED } from '../dispatch/offer-group.js';
 import { toOrderDto, type OrderDto } from './order.dto.js';
 import type { CreateOrderRequest, UpdateOrderStatusRequest } from './order.schema.js';
 import { insertOrderEvent, insertOutboxEvent } from './outbox.js';
@@ -23,7 +24,11 @@ type LockedOrder = Pick<
   Order,
   'id' | 'status' | 'paymentStatus' | 'customerId' | 'restaurantId' | 'assignedRiderId'
 > & { acceptanceExpired: boolean };
-type ActiveOffer = Pick<Offer, 'id' | 'riderId' | 'status' | 'reservationReleasedAt'>;
+type ActiveOffer = Pick<Offer, 'id' | 'riderId' | 'status' | 'reservationReleasedAt'> & {
+  /** Second offer of a batch that the rider has not answered, and whether its time is over. */
+  unconfirmed: boolean;
+  due: boolean;
+};
 
 const orderInclude = { items: true } as const;
 export { POSTGRES_INT4_MAX };
@@ -323,6 +328,16 @@ async function applyForwardTransition(
   if (nextStatus === 'PICKED_UP' || nextStatus === 'DELIVERED') {
     assignment = await lockAssignment(tx, order);
     assertAcceptedOffer(order, assignment);
+    if (nextStatus === 'PICKED_UP' && assignment.unconfirmed) {
+      // The pickup is the rider's answer to the second offer of a batch, so it has the same deadline.
+      if (assignment.due) {
+        throw notAccepted();
+      }
+      await tx.offer.update({
+        where: { id: assignment.id },
+        data: { acceptedAt: now, confirmedAt: now },
+      });
+    }
   }
 
   if (nextStatus === 'ACCEPTED') {
@@ -436,17 +451,24 @@ async function cancelLockedOrder(
   });
 }
 
-function assertAcceptedOffer(order: LockedOrder, offer: ActiveOffer | null): void {
+function notAccepted(): AppError {
+  return new AppError(
+    409,
+    'INVALID_ORDER_TRANSITION',
+    'The order cannot move until a rider has accepted the offer.',
+  );
+}
+
+function assertAcceptedOffer(
+  order: LockedOrder,
+  offer: ActiveOffer | null,
+): asserts offer is ActiveOffer {
   if (
     !order.assignedRiderId ||
     offer?.status !== 'ACCEPTED' ||
     offer.riderId !== order.assignedRiderId
   ) {
-    throw new AppError(
-      409,
-      'INVALID_ORDER_TRANSITION',
-      'The order cannot move until a rider has accepted the offer.',
-    );
+    throw notAccepted();
   }
 }
 
@@ -467,10 +489,14 @@ async function lockAssignment(
   if (riderId) {
     await tx.$queryRaw`SELECT user_id FROM riders WHERE user_id = ${riderId}::uuid FOR UPDATE`;
   }
-  if (activeOffer) {
-    await tx.$queryRaw`SELECT id FROM offers WHERE id = ${activeOffer.id}::uuid FOR UPDATE`;
+  if (!activeOffer) {
+    return null;
   }
-  return activeOffer;
+  const [answer] = await tx.$queryRaw<Array<{ unconfirmed: boolean; due: boolean }>>`
+    SELECT ${UNCONFIRMED} AS unconfirmed, o.expires_at <= clock_timestamp() AS due
+    FROM offers o WHERE o.id = ${activeOffer.id}::uuid FOR UPDATE
+  `;
+  return { ...activeOffer, unconfirmed: answer!.unconfirmed, due: answer!.due };
 }
 
 async function releaseAssignment(
