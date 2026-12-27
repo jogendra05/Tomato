@@ -3,6 +3,7 @@ import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import { parseEnv } from '../src/config/env.js';
+import { createEvalActorsRequestSchema } from '../src/modules/actors/eval-actors.schema.js';
 import { VALID_ENV } from './helpers/valid-env.js';
 
 const unusedPrisma = {
@@ -40,40 +41,6 @@ describe('POST /api/eval/actors', () => {
 
     expect(response.status).toBe(404);
     expect(response.body.error.code).toBe('EVAL_HOOK_DISABLED');
-  });
-
-  it('returns 422 when required fields are missing', async () => {
-    const env = parseEnv({ ...VALID_ENV, EVAL_ACTORS_ENABLED: 'true' });
-    const app = createApp({ env, prisma: unusedPrisma });
-
-    const response = await request(app).post('/api/eval/actors').send({
-      riders: 1,
-      restaurants: 1,
-      customers: 1,
-    });
-
-    expect(response.status).toBe(422);
-    expect(response.body.error.code).toBe('VALIDATION_ERROR');
-  });
-
-  it('returns 422 when any single required field is omitted', async () => {
-    const env = parseEnv({ ...VALID_ENV, EVAL_ACTORS_ENABLED: 'true' });
-    const app = createApp({ env, prisma: unusedPrisma });
-    const requiredFields = [
-      'riders',
-      'restaurants',
-      'customers',
-      'near',
-      'rider_capacity',
-    ] as const;
-
-    for (const field of requiredFields) {
-      const body: Record<string, unknown> = { ...validBody };
-      delete body[field];
-      const response = await request(app).post('/api/eval/actors').send(body);
-      expect(response.status).toBe(422);
-      expect(response.body.error.code).toBe('VALIDATION_ERROR');
-    }
   });
 
   it('returns 422 for negative counts, zero capacity, and out-of-range coordinates', async () => {
@@ -134,23 +101,22 @@ describe('POST /api/eval/actors', () => {
     expect(response.body.error.code).toBe('VALIDATION_ERROR');
   });
 
-  it('returns 422 for unknown request fields and does not invent defaults', async () => {
-    const env = parseEnv({ ...VALID_ENV, EVAL_ACTORS_ENABLED: 'true' });
-    const app = createApp({ env, prisma: unusedPrisma });
-
-    const extra = await request(app)
-      .post('/api/eval/actors')
-      .send({ ...validBody, extra: true });
-    const missingCapacity = await request(app)
-      .post('/api/eval/actors')
-      .send({
-        riders: 1,
-        restaurants: 1,
-        customers: 1,
-        near: { lat: 19.076, lng: 72.8777 },
-      });
-
-    expect(extra.status).toBe(422);
-    expect(missingCapacity.status).toBe(422);
+  it('fills in what a caller leaves out and ignores unknown fields', () => {
+    const schema = createEvalActorsRequestSchema(500);
+    const near = { lat: 12.9716, lng: 77.5946 };
+    expect(schema.parse({ riders: 3, near: { ...validBody.near, city: 'Mumbai' }, x: 1 })).toEqual({
+      riders: 3,
+      restaurants: 0,
+      customers: 0,
+      near: validBody.near,
+      rider_capacity: 2,
+    });
+    expect(schema.parse({ restaurants: 1, customers: 1 })).toEqual({
+      riders: 0,
+      restaurants: 1,
+      customers: 1,
+      near,
+      rider_capacity: 2,
+    });
   });
 });

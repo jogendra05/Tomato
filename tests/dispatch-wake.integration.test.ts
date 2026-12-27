@@ -104,6 +104,26 @@ describe('waking waiting orders', () => {
     expect((await pending(orderId)).due).toBe(false);
   });
 
+  it('gives a free place to an order that was never offered before an older one', async () => {
+    const [ignored, fresh] = (await waitingOrders(2)) as [string, string];
+    const [rider, other] = actors.riders.map((actor) => actor.id) as [string, string];
+    await prisma.rider.update({ where: { userId: rider }, data: { capacity: 1 } });
+    await prisma.offer.create({
+      data: {
+        orderId: ignored,
+        riderId: other,
+        dispatchRound: 0,
+        status: 'EXPIRED',
+        expiresAt: new Date(),
+        reservationReleasedAt: new Date(),
+      },
+    });
+    await pingRiders(redis, [rider], actors.near);
+    expect(await wakeWaitingOrders({ prisma, redis, env }, rider)).toBe(1);
+    expect((await pending(fresh)).due).toBe(true);
+    expect((await pending(ignored)).due).toBe(false);
+  });
+
   it('wakes the longest-waiting orders, one per free place, and only once', async () => {
     const [first, second] = (await waitingOrders(2)) as [string, string];
     const rider = actors.riders[0]!.id;

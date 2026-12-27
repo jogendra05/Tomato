@@ -189,7 +189,9 @@ describe('create-admin CLI', { timeout: 30_000 }, () => {
       const response = await request(app)
         .post('/api/eval/actors')
         .send({ ...actors, ...extra });
-      expect(response.status).toBe(422);
+      // The extra field is ignored. It never creates an administrator.
+      expect(Object.keys(response.body).sort()).toEqual(['customers', 'restaurants', 'riders']);
+      expect(await adminCount()).toBe(before);
     }
     const created = await request(app).post('/api/eval/actors').send(actors);
     expect(created.status).toBe(200);

@@ -86,8 +86,9 @@ export const envSchema = z
     // A search that found no rider is repeated after this wait, at most this many times. After the
     // last one the order goes to operations.
     DISPATCH_RETRY_SECONDS: positiveInt.default(5),
-    DISPATCH_MAX_RETRIES: positiveInt.default(180),
-    // Counted from the offer. An ignored offer takes OFFER_TTL_SECONDS of it.
+    DISPATCH_MAX_RETRIES: positiveInt.default(60),
+    // Counted from the offer. An ignored offer takes OFFER_TTL_SECONDS of it. Doubles after the
+    // second offer to the same rider, triples after the third, and so on.
     DISPATCH_RIDER_COOLDOWN_SECONDS: positiveInt.default(60),
     // Orders dispatched at once. Each holds one worker database connection while it reserves.
     DISPATCH_CONCURRENCY: positiveInt.default(2),

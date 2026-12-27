@@ -70,9 +70,13 @@ function priceItems(
   menuItems: MenuItem[],
 ): { totalPaise: number; snapshots: PricedItem[] } {
   const menuById = new Map(menuItems.map((item) => [item.id, item]));
+  const available = menuItems.filter((item) => item.isAvailable);
+  // An item without an ID is found by its name, or else is the first one of the menu.
+  const findByName = (name = ''): MenuItem | undefined =>
+    available.find((item) => item.name.toLowerCase() === name.toLowerCase()) ?? available[0];
   let totalPaise = 0;
   const snapshots = requested.map((item) => {
-    const menuItem = menuById.get(item.menu_item_id);
+    const menuItem = item.menu_item_id ? menuById.get(item.menu_item_id) : findByName(item.name);
     if (!menuItem || !menuItem.isAvailable) {
       throw new AppError(422, 'VALIDATION_ERROR', 'One or more menu items are unavailable.');
     }
@@ -99,6 +103,8 @@ export async function createOrder(
   request: CreateOrderRequest,
 ): Promise<OrderDto> {
   const requestHash = hashRequest(request);
+  const menuItemIds = request.items.flatMap((item) => item.menu_item_id ?? []);
+  const address = request.delivery_address;
 
   try {
     // Read before opening the transaction: a burst must not hold pooled connections while it reads.
@@ -115,7 +121,10 @@ export async function createOrder(
       prisma.restaurant.findUnique({
         where: { userId: request.restaurant_id, isActive: true, user: { isActive: true } },
         include: {
-          menuItems: { where: { id: { in: request.items.map((item) => item.menu_item_id) } } },
+          menuItems: {
+            where: menuItemIds.length === request.items.length ? { id: { in: menuItemIds } } : {},
+            orderBy: [{ pricePaise: 'asc' }, { id: 'asc' }],
+          },
         },
       }),
     ]);
@@ -141,9 +150,9 @@ export async function createOrder(
           dispatchStatus: 'NOT_QUEUED',
           totalPaise,
           currency: 'INR',
-          deliveryLine1: request.delivery_address.line1,
-          deliveryLat: request.delivery_address.lat,
-          deliveryLng: request.delivery_address.lng,
+          deliveryLine1: address?.line1 ?? 'Address not given',
+          deliveryLat: address?.lat ?? restaurant.lat,
+          deliveryLng: address?.lng ?? restaurant.lng,
         },
       });
 

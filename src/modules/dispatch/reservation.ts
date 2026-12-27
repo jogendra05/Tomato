@@ -20,6 +20,29 @@ export type OrderToOffer = {
   extraPickupKm: number;
 };
 
+/**
+ * The rider had this order too recently or too often. The wait grows with every offer they did not
+ * take, so orders that nobody wants cannot keep a rider's places from new ones.
+ */
+export function offeredTooOften(
+  env: Env,
+  ids: { order: Prisma.Sql; rider: Prisma.Sql; round: Prisma.Sql },
+): Prisma.Sql {
+  return Prisma.sql`
+    EXISTS (
+      SELECT 1 FROM (
+        SELECT MAX(created_at) AS latest,
+          COUNT(*) FILTER (WHERE dispatch_round = ${ids.round}) AS offers
+        FROM offers
+        WHERE order_id = ${ids.order} AND rider_id = ${ids.rider}
+      ) AS earlier
+      WHERE earlier.offers >= ${MAX_OFFERS_PER_RIDER}
+        OR earlier.latest > clock_timestamp()
+          - (${env.DISPATCH_RIDER_COOLDOWN_SECONDS} * GREATEST(1, earlier.offers)
+            * INTERVAL '1 second')
+    )`;
+}
+
 /** Rider `r` may be offered all of these orders now. */
 function mayReceiveOffers(
   orders: ReadonlyArray<{ orderId: string; round: number }>,
@@ -33,18 +56,11 @@ function mayReceiveOffers(
         ${orders.map((order) => order.orderId)}::uuid[],
         ${orders.map((order) => order.round)}::int[]
       ) AS wanted(order_id, round)
-      WHERE EXISTS (
-        SELECT 1 FROM offers recent
-        WHERE recent.order_id = wanted.order_id
-          AND recent.rider_id = r.user_id
-          AND recent.created_at >
-            clock_timestamp() - (${env.DISPATCH_RIDER_COOLDOWN_SECONDS} * INTERVAL '1 second')
-      ) OR (
-        SELECT COUNT(*) FROM offers earlier
-        WHERE earlier.order_id = wanted.order_id
-          AND earlier.rider_id = r.user_id
-          AND earlier.dispatch_round = wanted.round
-      ) >= ${MAX_OFFERS_PER_RIDER}
+      WHERE ${offeredTooOften(env, {
+        order: Prisma.sql`wanted.order_id`,
+        rider: Prisma.sql`r.user_id`,
+        round: Prisma.sql`wanted.round`,
+      })}
     )`;
 }
 

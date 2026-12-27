@@ -68,7 +68,7 @@ flowchart TB
 
 - The customer orders, the signed webhook confirms the payment, and the restaurant accepts and marks the order `READY`.
 - The order change and its event are saved together in PostgreSQL, so a Kafka outage delays work but loses nothing.
-- The worker finds the nearest free rider and makes an offer. After 30 seconds without an answer, the next rider is asked. If no rider is free, it searches again every 5 seconds, and riders who missed or rejected the order can be asked again after a minute.
+- The worker finds the nearest free rider and makes an offer. After 30 seconds without an answer, the next rider is asked. If no rider is free, it searches again every 5 seconds, and riders who missed or rejected the order can be asked again after a minute. New orders go first.
 - Every location ping from the rider reaches the customer live, with a new ETA, until `DELIVERED`.
 
 ## Quick start with Docker
@@ -144,18 +144,18 @@ curl -X POST http://127.0.0.1:3000/api/eval/actors -H 'Content-Type: application
 
 `GET /docs` describes every route; `GET /openapi.json` is the same contract for machines. Send `Authorization: Bearer <token>` except where noted.
 
-| Required endpoint                             | Who                                | Notes                                                    |
-| --------------------------------------------- | ---------------------------------- | -------------------------------------------------------- |
-| `POST /api/orders`                            | Customer                           | Needs `Idempotency-Key`                                  |
-| `POST /api/orders/:id/status`                 | Restaurant, rider, customer, admin | Only legal steps; others answer `409`                    |
-| `GET /api/orders/:id`                         | The order's parties, admin         | Has `id`, `status`, `total`, ETA                         |
-| `GET /api/orders/:id/track`                   | The order's parties, admin         | SSE, see below                                           |
-| `POST /api/riders/:id/location`               | That rider                         | `lat`, `lng`; optional `sequence`, which must rise       |
-| `GET /api/riders/:id/offers`                  | That rider                         | Open offers; two orders on one route can appear together |
-| `POST /api/riders/:id/offers/:offerId/accept` | That rider                         | Within 30 seconds, then `409`; there is also `/reject`   |
-| `POST /api/payments/webhook`                  | Payment provider, signed           | No token; checks signature, age, amount and repeats      |
-| `POST /api/support/ask`                       | The order's customer, admin        | `order_id`, `question`                                   |
-| `POST /api/eval/actors`                       | Evaluator                          | No token; only with `EVAL_ACTORS_ENABLED=true`           |
+| Required endpoint                             | Who                                | Notes                                                     |
+| --------------------------------------------- | ---------------------------------- | --------------------------------------------------------- |
+| `POST /api/orders`                            | Customer                           | Needs `Idempotency-Key`; only `restaurant_id` is required |
+| `POST /api/orders/:id/status`                 | Restaurant, rider, customer, admin | Only legal steps; others answer `409`                     |
+| `GET /api/orders/:id`                         | The order's parties, admin         | Has `id`, `status`, `total`, ETA                          |
+| `GET /api/orders/:id/track`                   | The order's parties, admin         | SSE, see below                                            |
+| `POST /api/riders/:id/location`               | That rider                         | `lat`, `lng`; optional `sequence`, which must rise        |
+| `GET /api/riders/:id/offers`                  | That rider                         | Open offers; two orders on one route can appear together  |
+| `POST /api/riders/:id/offers/:offerId/accept` | That rider                         | Within 30 seconds, then `409`; there is also `/reject`    |
+| `POST /api/payments/webhook`                  | Payment provider, signed           | No token; checks signature, age, amount and repeats       |
+| `POST /api/support/ask`                       | The order's customer, admin        | `order_id`, `question`                                    |
+| `POST /api/eval/actors`                       | Evaluator                          | No token; only with `EVAL_ACTORS_ENABLED=true`            |
 
 Also: `POST /api/auth/signup`, `POST /api/auth/login`, `GET /api/auth/me`, `GET /api/restaurants/:restaurantId/menu`, `GET /api/ops/delays` (admin), `GET /health/live`, `GET /health`.
 

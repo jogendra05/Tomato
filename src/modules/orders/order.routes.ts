@@ -8,7 +8,7 @@ import { asyncHandler } from '../../shared/http/async-handler.js';
 import { riderBecameFree } from '../dispatch/wake-waiting.js';
 import { notifyOrderChanged } from '../tracking/notify.js';
 import { attachOrderEta } from '../tracking/snapshot.service.js';
-import { createOrderSchema, updateOrderStatusSchema } from './order.schema.js';
+import { parseCreateOrder, parseOrderStatus } from './order.schema.js';
 import { createOrder, getOrder, updateOrderStatus } from './order.service.js';
 import { uuidText } from '../../shared/validation/text.js';
 
@@ -48,7 +48,7 @@ export function createOrderRouter(options: {
       if (!req.auth) {
         throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is missing.');
       }
-      const body = createOrderSchema.parse(req.body);
+      const body = parseCreateOrder(req.body);
       const order = await createOrder(
         options.prisma,
         req.auth,
@@ -85,7 +85,7 @@ export function createOrderRouter(options: {
         options.prisma,
         req.auth,
         orderIdSchema.parse(req.params.id),
-        updateOrderStatusSchema.parse(req.body),
+        parseOrderStatus(req.body),
         (riderId) => {
           if (redis) {
             riderBecameFree({ prisma: options.prisma, redis, env: options.env }, riderId);

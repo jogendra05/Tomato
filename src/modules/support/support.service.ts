@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import type { Redis } from 'ioredis';
 import type { Env } from '../../config/env.js';
+import type { AuthPrincipal } from '../../shared/auth/types.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import { getLogger } from '../../shared/observability/logger.js';
@@ -37,6 +38,31 @@ let activeModelCalls = 0;
 
 export function resetSupportConcurrencyForTests(): void {
   activeModelCalls = 0;
+}
+
+/** The order a customer means who asks without naming one. */
+export async function findLatestOrderId(
+  prisma: PrismaClient,
+  actor: AuthPrincipal,
+): Promise<string> {
+  if (actor.role === 'CUSTOMER') {
+    const order = await prisma.order
+      .findFirst({
+        where: { customerId: actor.userId },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true },
+      })
+      .catch((error: unknown) =>
+        rethrowMappedError(error, {
+          operation: 'support.latest_order',
+          unavailableMessage: 'Support is temporarily unavailable.',
+        }),
+      );
+    if (order) {
+      return order.id;
+    }
+  }
+  throw new AppError(404, 'NOT_FOUND', 'No order was found. Send order_id.');
 }
 
 async function storeAssessments(

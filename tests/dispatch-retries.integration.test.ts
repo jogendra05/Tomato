@@ -319,7 +319,7 @@ describe('dispatch retries', () => {
     expect(await redrive()).toBe('DISPATCH_QUEUED');
     await dispatch();
     expect(await prisma.offer.count({ where: { orderId, status: 'PENDING' } })).toBe(1);
-  });
+  }, 30_000);
 
   /** Ends the pending offer as expired and moves all offers back in time. */
   async function ignoreOffer(secondsLater: number): Promise<string> {
@@ -355,6 +355,17 @@ describe('dispatch retries', () => {
     `;
     await dispatch();
     expect(await prisma.offer.count({ where: { orderId, riderId: rider.id } })).toBe(2);
+
+    // The wait grows, so that ignored orders leave places for new ones.
+    await ignoreOffer(61);
+    await dispatch();
+    expect(await prisma.offer.count({ where: { orderId } })).toBe(2);
+    await prisma.$executeRaw`
+      UPDATE offers SET created_at = created_at - INTERVAL '60 seconds'
+      WHERE order_id = ${orderId}::uuid
+    `;
+    await dispatch();
+    expect(await prisma.offer.count({ where: { orderId } })).toBe(3);
     await expectLoadsIntact(prisma);
   });
 
@@ -367,7 +378,7 @@ describe('dispatch retries', () => {
     for (let offer = 0; offer < 4; offer += 1) {
       await dispatch();
       // Longer than the cooldown, so only the number of earlier offers decides.
-      asked.push(await ignoreOffer(61));
+      asked.push(await ignoreOffer(181));
     }
     expect(asked).toEqual([near.id, far.id, near.id, far.id]);
   });

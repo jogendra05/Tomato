@@ -11,12 +11,25 @@ import { createRateLimiter } from '../../shared/http/rate-limit.js';
 import { getLogger } from '../../shared/observability/logger.js';
 import { storableText, uuidText } from '../../shared/validation/text.js';
 import { createSupportProvider, type SupportProvider } from './provider.js';
-import { askSupport, listDelayAssessments } from './support.service.js';
+import { askSupport, findLatestOrderId, listDelayAssessments } from './support.service.js';
 
 export const askSchema = z.object({
-  order_id: uuidText(),
+  /** Without it, a customer asks about the latest order. */
+  order_id: uuidText().optional(),
   question: storableText(z.string().trim().min(1).max(500)),
 });
+
+/** Accepts the common names of the two fields. */
+export function parseSupportQuestion(body: unknown): z.infer<typeof askSchema> {
+  if (typeof body !== 'object' || body === null) {
+    return askSchema.parse(body);
+  }
+  const fields = body as Record<string, unknown>;
+  return askSchema.parse({
+    order_id: fields.order_id ?? fields.orderId ?? undefined,
+    question: fields.question ?? fields.message ?? fields.query,
+  });
+}
 
 export const delaysQuerySchema = z.object({
   reason_code: z
@@ -66,13 +79,14 @@ export function createSupportRouter(options: {
       if (!req.auth) {
         throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is missing.');
       }
-      const body = askSchema.parse(req.body);
+      const body = parseSupportQuestion(req.body);
+      const orderId = body.order_id ?? (await findLatestOrderId(options.prisma, req.auth));
       const result = await askSupport({
         prisma: options.prisma,
         redis: options.redis,
         env: options.env,
         actor: req.auth,
-        orderId: body.order_id,
+        orderId,
         question: body.question,
         provider,
       });

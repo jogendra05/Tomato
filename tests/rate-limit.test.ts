@@ -67,7 +67,9 @@ describe('rate limits in the app', () => {
   async function statuses(app: Express, url: string, forwardedFor: string[]): Promise<number[]> {
     const result: number[] = [];
     for (const ip of forwardedFor) {
-      result.push((await request(app).post(url).set('X-Forwarded-For', ip).send({})).status);
+      result.push(
+        (await request(app).post(url).set('X-Forwarded-For', ip).send({ riders: -1 })).status,
+      );
     }
     return result;
   }
@@ -123,7 +125,7 @@ describe('rate limits in the app', () => {
         const result: number[] = [];
         while (result.length < count) {
           const batch = Array.from({ length: Math.min(50, count - result.length) }, () =>
-            request(server).post(url).send({}),
+            request(server).post(url).send({ riders: -1 }),
           );
           result.push(...(await Promise.all(batch)).map((response) => response.status));
         }

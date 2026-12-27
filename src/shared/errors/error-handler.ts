@@ -75,6 +75,30 @@ function frameworkClientErrorStatus(error: unknown): number | undefined {
   return undefined;
 }
 
+const MAX_LOGGED_NAMES = 20;
+
+/** Says why a request was refused. Only names of fields, never their values. */
+function logRejection(req: Request, statusCode: number, code: string, details: unknown[]): void {
+  const body: unknown = req.body;
+  getLogger().info(
+    {
+      request_id: getRequestId(req),
+      method: req.method,
+      path: req.path,
+      status_code: statusCode,
+      code,
+      invalid: details.slice(0, MAX_LOGGED_NAMES),
+      body_fields:
+        typeof body === 'object' && body !== null
+          ? Object.keys(body)
+              .slice(0, MAX_LOGGED_NAMES)
+              .map((name) => name.slice(0, 40))
+          : [],
+    },
+    'request rejected',
+  );
+}
+
 export function notFoundHandler(req: Request, res: Response): void {
   res
     .status(404)
@@ -94,6 +118,9 @@ export function errorHandler(err: unknown, req: Request, res: Response, next: Ne
     if (err.statusCode >= 500) {
       logger.error({ err, cause: err.cause, request_id: requestId, code: err.code }, err.message);
     }
+    if (err.statusCode < 500 && err.statusCode !== 429) {
+      logRejection(req, err.statusCode, err.code, err.details);
+    }
     res.status(err.statusCode).json(toErrorBody(err.code, err.message, err.details, requestId));
     return;
   }
@@ -103,6 +130,7 @@ export function errorHandler(err: unknown, req: Request, res: Response, next: Ne
       path: issue.path.join('.'),
       message: issue.message,
     }));
+    logRejection(req, 422, 'VALIDATION_ERROR', details);
     res
       .status(422)
       .json(toErrorBody('VALIDATION_ERROR', 'Request validation failed.', details, requestId));
