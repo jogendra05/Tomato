@@ -12,7 +12,7 @@ import { startOutboxRelay } from '../src/workers/outbox-relay.worker.js';
 import { openDispatchFixture, pingRiders, type DispatchFixture } from './helpers/dispatch.js';
 import { createOrderUntil, seedActors, waitFor } from './helpers/integration.js';
 
-/** G2-12: one correlation ID from the READY request to the end of dispatch. */
+/** One correlation ID from the READY request to the end of dispatch. */
 describe('event trace through the worker', () => {
   let fixture: DispatchFixture;
   let kafka: Kafka;

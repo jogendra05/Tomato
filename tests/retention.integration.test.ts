@@ -23,7 +23,7 @@ import { isolatedProcessEnv, repoRoot } from './helpers/process.js';
 const HOUR_MS = 3_600_000;
 const hoursAgo = (hours: number): Date => new Date(Date.now() - hours * HOUR_MS);
 
-/** G3-11: old technical records go, business records stay. */
+/** Old technical records go, business records stay. */
 describe('retention', () => {
   let fixture: DispatchFixture;
   let prisma: PrismaClient;

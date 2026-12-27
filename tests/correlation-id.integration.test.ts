@@ -21,7 +21,7 @@ import {
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
-/** G1-11: an event must lead back to the request that caused it. */
+/** An event must lead back to the request that caused it. */
 describe('event correlation IDs', () => {
   let database: TempDatabase;
   let prisma: PrismaClient;

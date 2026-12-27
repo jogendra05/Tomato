@@ -123,7 +123,7 @@ function fakeKafka(script: Behaviour[]) {
 
 const advance = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
-/** G1-01: a consumer that KafkaJS abandons must not leave the worker alive but idle. */
+/** A consumer that KafkaJS abandons must not leave the worker alive but idle. */
 describe('Kafka consumer restart', () => {
   beforeEach(() => {
     vi.useFakeTimers();

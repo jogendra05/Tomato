@@ -19,7 +19,7 @@ import {
 } from './helpers/dispatch.js';
 import { seedActors, waitFor } from './helpers/integration.js';
 
-/** G3-01: handling messages in batches must not lose, reorder or commit any of them too early. */
+/** Handling messages in batches must not lose, reorder or commit any of them too early. */
 describe('batches of Kafka messages', () => {
   let kafka: Kafka;
   let admin: Admin;

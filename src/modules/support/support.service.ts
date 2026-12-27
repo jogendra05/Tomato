@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
+import type { Redis } from 'ioredis';
+import type { Env } from '../../config/env.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import { getLogger } from '../../shared/observability/logger.js';
 import { buildDeterministicAnswer, renderModelAnswer } from './answer.js';
 import type { DelayClassification } from './delay.js';
-import { SupportProviderError, type SupportProvider } from './provider.js';
+import { isKeyFailure, SupportProviderError, type SupportProvider } from './provider.js';
 import {
   executeSupportTool,
+  findLateOrders,
   readSupportReport,
   type SupportFacts,
   type SupportToolOptions,
@@ -15,6 +18,9 @@ import {
 
 /** The same finding about an order is stored once in this time, however often someone asks. */
 const REPEATED_ASSESSMENT_MINUTES = 10;
+
+const ASSISTANT_UNAVAILABLE =
+  'Our AI assistant is not available right now, so here are the latest details of your order.';
 
 export type SupportAskResponse = {
   order_id: string;
@@ -33,39 +39,54 @@ export function resetSupportConcurrencyForTests(): void {
   activeModelCalls = 0;
 }
 
-async function storeAssessment(
+async function storeAssessments(
   prisma: PrismaClient,
-  orderId: string,
-  delay: DelayClassification,
+  assessments: Array<{ orderId: string; delay: DelayClassification }>,
 ): Promise<void> {
+  if (assessments.length === 0) {
+    return;
+  }
+  const rows = assessments.map(({ orderId, delay }) => ({
+    id: randomUUID(),
+    order_id: orderId,
+    reason_code: delay.reason_code,
+    evidence: delay.evidence,
+    confidence: delay.confidence,
+  }));
   await prisma.$executeRaw`
     INSERT INTO delay_assessments (id, order_id, reason_code, evidence, confidence)
-    SELECT ${randomUUID()}::uuid, ${orderId}::uuid, ${delay.reason_code}::"DelayReasonCode",
-      ${JSON.stringify(delay.evidence)}::jsonb, ${delay.confidence}
+    SELECT found.id, found.order_id, found.reason_code::"DelayReasonCode", found.evidence,
+      found.confidence
+    FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb) AS found(
+      id uuid, order_id uuid, reason_code text, evidence jsonb, confidence double precision
+    )
     WHERE NOT EXISTS (
-      SELECT 1 FROM delay_assessments
-      WHERE order_id = ${orderId}::uuid
-        AND reason_code = ${delay.reason_code}::"DelayReasonCode"
-        AND assessed_at > NOW() - (${REPEATED_ASSESSMENT_MINUTES} * INTERVAL '1 minute')
+      SELECT 1 FROM delay_assessments known
+      WHERE known.order_id = found.order_id
+        AND known.reason_code = found.reason_code::"DelayReasonCode"
+        AND known.assessed_at > NOW() - (${REPEATED_ASSESSMENT_MINUTES} * INTERVAL '1 minute')
     )
   `;
 }
+
+type ModelReply = { text: string | null; noKeyWorks: boolean };
 
 /** The model's text, or null if it failed for any reason. Never throws. */
 async function askModel(
   provider: SupportProvider,
   question: string,
   tools: SupportToolOptions,
-): Promise<string | null> {
+): Promise<ModelReply> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), tools.env.AI_TIMEOUT_MS);
   const started = Date.now();
   try {
-    return await provider.complete({
+    const text = await provider.complete({
       question,
       signal: controller.signal,
       executeTool: async (name) => await executeSupportTool(name, tools),
     });
+    return { text, noKeyWorks: false };
   } catch (error: unknown) {
     getLogger().warn(
       {
@@ -87,7 +108,7 @@ async function askModel(
       },
       'Support model failed; using the fixed answer',
     );
-    return null;
+    return { text: null, noKeyWorks: isKeyFailure(error) };
   } finally {
     clearTimeout(timeout);
   }
@@ -100,20 +121,21 @@ export async function askSupport(
   try {
     let report = await readSupportReport(options);
     let modelText: string | null = null;
+    let noKeyWorks = false;
     if (provider) {
       if (activeModelCalls >= options.env.AI_MAX_CONCURRENCY) {
         throw new AppError(429, 'SUPPORT_BUSY', 'Support is busy. Try again shortly.');
       }
       activeModelCalls += 1;
       try {
-        modelText = await askModel(provider, question, options);
+        ({ text: modelText, noKeyWorks } = await askModel(provider, question, options));
       } finally {
         activeModelCalls = Math.max(0, activeModelCalls - 1);
       }
       // The order may have moved on while the model was thinking.
       report = await readSupportReport(options);
     }
-    await storeAssessment(options.prisma, orderId, report.delay);
+    await storeAssessments(options.prisma, [{ orderId, delay: report.delay }]);
 
     let answer = modelText === null ? null : renderModelAnswer(modelText, report);
     if (modelText !== null && answer === null) {
@@ -123,6 +145,9 @@ export async function askSupport(
       );
     }
     answer ??= buildDeterministicAnswer(question, report);
+    if (noKeyWorks) {
+      answer = `${ASSISTANT_UNAVAILABLE} ${answer}`;
+    }
 
     return {
       order_id: orderId,
@@ -142,8 +167,26 @@ export async function askSupport(
   }
 }
 
+/**
+ * Records the open orders that are late right now, so that operations see them without anyone asking
+ * support first. The list is still useful without this, so a failure is only logged.
+ */
+async function recordLateOrders(options: {
+  prisma: PrismaClient;
+  redis: Redis;
+  env: Env;
+}): Promise<void> {
+  try {
+    await storeAssessments(options.prisma, await findLateOrders(options));
+  } catch (error: unknown) {
+    getLogger().warn({ err: error }, 'Could not record late orders');
+  }
+}
+
 export async function listDelayAssessments(options: {
   prisma: PrismaClient;
+  redis: Redis;
+  env: Env;
   reasonCode?: string;
   from?: Date;
   to?: Date;
@@ -162,6 +205,10 @@ export async function listDelayAssessments(options: {
   page_size: number;
 }> {
   try {
+    // Only for the first page: new rows would move the others while someone reads on.
+    if (options.page === 1) {
+      await recordLateOrders(options);
+    }
     const items = await options.prisma.delayAssessment.findMany({
       where: {
         reasonCode: options.reasonCode as never,

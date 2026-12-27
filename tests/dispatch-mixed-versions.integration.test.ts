@@ -19,7 +19,7 @@ const describeStep = (step: Step): string => `${step.version} ${step.action} ${s
 
 /**
  * During an update, API and worker processes from before batching may work on the same database.
- * They see a batch as two single offers.
+ * Both versions answer and end every offer of a batch on its own.
  */
 describe('batches while an older version is still running', () => {
   let world: BatchWorld;
@@ -101,8 +101,6 @@ describe('batches while an older version is still running', () => {
     }
     await expire(worker, pair);
     await world.expectConsistent();
-    // An old worker leaves an unanswered order with the rider until a new one looks at it.
-    await expire('new', pair);
     for (const index of [0, 1] as const) {
       const order = await world.readOrder(pair.orders[index]);
       const kept = order.assignedRiderId === pair.rider.id;
@@ -122,7 +120,7 @@ describe('batches while an older version is still running', () => {
 
   // Without late answers too, because a late answer could repair what the steps before it broke.
   it.each(VERSIONS.flatMap((worker) => [[worker, false] as const, [worker, true] as const]))(
-    'keeps accepted offers and gives back the others, except in one known case (%s worker, late answers: %s)',
+    'keeps accepted offers and gives back the others (%s worker, late answers: %s)',
     async (worker, answersLate) => {
       const problems: string[] = [];
       for (const first of STEPS) {
@@ -130,20 +128,12 @@ describe('batches while an older version is still running', () => {
           problems.push(...(await play([first, second], worker, answersLate)));
         }
       }
-      // The one gap, and why README forbids an old API next to a worker that makes batches: the old
-      // API answers 200 for the second order, which is assigned already, but does not store that. The
-      // order is then dispatched again at the deadline although the rider was told to have it.
-      const gap = ([0, 1] as const).flatMap((offer) => {
-        const other = offer === 0 ? 1 : 0;
-        const name = `new accept ${offer}, old accept ${other}, deadline (${worker} worker)`;
-        return [`${name}: offer ${other} taken back`, `${name}: wrong load`];
-      });
-      expect(problems.sort()).toEqual(gap.sort());
+      expect(problems).toEqual([]);
     },
     60_000,
   );
 
-  it('an old worker takes a half answered batch from an offline rider completely', async () => {
+  it('an old worker takes an accepted and a pending offer from an offline rider', async () => {
     const pair = await world.offerPair([riders.pop()!]);
     expect(await run(pair, { version: 'new', action: 'accept', offer: 0 })).toBe(true);
     await oldExpire(world.prisma, pair.offers, true);

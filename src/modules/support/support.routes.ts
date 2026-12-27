@@ -9,12 +9,13 @@ import { AppError } from '../../shared/errors/app-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
 import { createRateLimiter } from '../../shared/http/rate-limit.js';
 import { getLogger } from '../../shared/observability/logger.js';
+import { storableText, uuidText } from '../../shared/validation/text.js';
 import { createSupportProvider, type SupportProvider } from './provider.js';
 import { askSupport, listDelayAssessments } from './support.service.js';
 
 export const askSchema = z.object({
-  order_id: z.string().uuid(),
-  question: z.string().trim().min(1).max(500),
+  order_id: uuidText(),
+  question: storableText(z.string().trim().min(1).max(500)),
 });
 
 export const delaysQuerySchema = z.object({
@@ -30,8 +31,8 @@ export const delaysQuerySchema = z.object({
       'UNKNOWN',
     ])
     .optional(),
-  from: z.string().datetime().optional(),
-  to: z.string().datetime().optional(),
+  from: z.string().datetime({ offset: true }).optional(),
+  to: z.string().datetime({ offset: true }).optional(),
   page: z.coerce.number().int().positive().default(1),
   page_size: z.coerce.number().int().positive().max(100).default(20),
 });
@@ -82,7 +83,7 @@ export function createSupportRouter(options: {
   return router;
 }
 
-export function createOpsRouter(options: { env: Env; prisma: PrismaClient }): Router {
+export function createOpsRouter(options: { env: Env; prisma: PrismaClient; redis: Redis }): Router {
   const router = Router();
   const auth = authenticate(options.env);
 
@@ -94,6 +95,8 @@ export function createOpsRouter(options: { env: Env; prisma: PrismaClient }): Ro
       const query = delaysQuerySchema.parse(req.query);
       const result = await listDelayAssessments({
         prisma: options.prisma,
+        redis: options.redis,
+        env: options.env,
         reasonCode: query.reason_code,
         from: query.from ? new Date(query.from) : undefined,
         to: query.to ? new Date(query.to) : undefined,

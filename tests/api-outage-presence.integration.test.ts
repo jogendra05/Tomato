@@ -25,7 +25,7 @@ import { seedActors, waitFor, type SeededActors } from './helpers/integration.js
 /** Must be longer than the 5 seconds after which the worker notices that no API reports. */
 const WINDOW_SECONDS = 7;
 
-/** G3-13 and G3-27: silence proves a rider offline only while pings could arrive. */
+/** Silence proves a rider offline only while pings could arrive. */
 describe('rider presence around an API outage', () => {
   let fixture: DispatchFixture;
   let prisma: PrismaClient;

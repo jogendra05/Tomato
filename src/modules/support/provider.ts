@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Env } from '../../config/env.js';
+import { getLogger } from '../../shared/observability/logger.js';
 import { COURTESY_SENTENCES } from './answer.js';
 import { SUPPORT_TOOL_NAMES, type SupportToolName } from './tools.js';
 
@@ -99,9 +100,17 @@ function statusFailure(status: number): ProviderFailure {
   return status === 408 || status >= 500 ? 'unavailable' : 'rejected';
 }
 
-/** `apiKey` and `model` come from the environment. No model is assumed, because they retire. */
+/** True when another key may still work: this one is out of quota, invalid or blocked. */
+export function isKeyFailure(error: unknown): boolean {
+  return (
+    error instanceof SupportProviderError &&
+    (error.kind === 'rate_limited' || error.kind === 'rejected')
+  );
+}
+
+/** Keys and `model` come from the environment. No model is assumed, because they retire. */
 export function createGeminiSupportProvider(options: {
-  apiKey: string;
+  apiKeys: string[];
   model: string;
   baseUrl: string;
   maxToolCalls: number;
@@ -110,12 +119,13 @@ export function createGeminiSupportProvider(options: {
   const url = `${baseUrl}/models/${encodeURIComponent(options.model)}:generateContent`;
 
   const generate = async (
+    apiKey: string,
     contents: unknown[],
     signal: AbortSignal,
   ): Promise<{ content: Record<string, unknown>; parts: z.infer<typeof geminiPartSchema>[] }> => {
     const response = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': options.apiKey },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: GEMINI_INSTRUCTION }] },
         contents,
@@ -152,48 +162,73 @@ export function createGeminiSupportProvider(options: {
     return { content: candidate.content, parts: candidate.content.parts };
   };
 
+  const converse = async (apiKey: string, request: SupportProviderRequest): Promise<string> => {
+    const contents: unknown[] = [{ role: 'user', parts: [{ text: request.question }] }];
+    let toolCalls = 0;
+    for (;;) {
+      const { content, parts } = await generate(apiKey, contents, request.signal);
+      const calls = parts.flatMap((part) => (part.functionCall ? [part.functionCall] : []));
+      if (calls.length === 0) {
+        const text = parts
+          .filter((part) => !part.thought)
+          .map((part) => part.text ?? '')
+          .join('')
+          .trim();
+        if (!text) {
+          throw new SupportProviderError('invalid_response', 'no text');
+        }
+        return text;
+      }
+
+      toolCalls += calls.length;
+      if (toolCalls > options.maxToolCalls) {
+        throw new SupportProviderError('tool_limit', `${toolCalls} calls`);
+      }
+      // Gemini refuses a function call that comes back without its thought signature, so the
+      // model's content is returned exactly as received, and all results follow it together.
+      contents.push(content);
+      const results: unknown[] = [];
+      for (const call of calls) {
+        const name = SUPPORT_TOOL_NAMES.find((tool) => tool === call.name);
+        if (!name) {
+          throw new SupportProviderError('invalid_response', 'unknown tool');
+        }
+        results.push({
+          functionResponse: {
+            ...(call.id === undefined ? {} : { id: call.id }),
+            name,
+            response: { result: await request.executeTool(name) },
+          },
+        });
+      }
+      contents.push({ role: 'user', parts: results });
+    }
+  };
+
+  // The key that worked last, so that a used-up key does not cost a request for every question.
+  let current = 0;
+
   return {
     name: 'gemini',
     async complete(request) {
-      const contents: unknown[] = [{ role: 'user', parts: [{ text: request.question }] }];
-      let toolCalls = 0;
-      for (;;) {
-        const { content, parts } = await generate(contents, request.signal);
-        const calls = parts.flatMap((part) => (part.functionCall ? [part.functionCall] : []));
-        if (calls.length === 0) {
-          const text = parts
-            .filter((part) => !part.thought)
-            .map((part) => part.text ?? '')
-            .join('')
-            .trim();
-          if (!text) {
-            throw new SupportProviderError('invalid_response', 'no text');
-          }
+      const first = current;
+      for (let tried = 1; ; tried += 1) {
+        const index = (first + tried - 1) % options.apiKeys.length;
+        try {
+          // A new key starts the conversation again, because the old one belongs to another project.
+          const text = await converse(options.apiKeys[index]!, request);
+          current = index;
           return text;
-        }
-
-        toolCalls += calls.length;
-        if (toolCalls > options.maxToolCalls) {
-          throw new SupportProviderError('tool_limit', `${toolCalls} calls`);
-        }
-        // Gemini refuses a function call that comes back without its thought signature, so the
-        // model's content is returned exactly as received, and all results follow it together.
-        contents.push(content);
-        const results: unknown[] = [];
-        for (const call of calls) {
-          const name = SUPPORT_TOOL_NAMES.find((tool) => tool === call.name);
-          if (!name) {
-            throw new SupportProviderError('invalid_response', 'unknown tool');
+        } catch (error: unknown) {
+          if (!isKeyFailure(error) || tried >= options.apiKeys.length) {
+            throw error;
           }
-          results.push({
-            functionResponse: {
-              ...(call.id === undefined ? {} : { id: call.id }),
-              name,
-              response: { result: await request.executeTool(name) },
-            },
-          });
+          const { kind, detail } = error as SupportProviderError;
+          getLogger().warn(
+            { key_number: index + 1, failure: kind, detail },
+            'Gemini key failed; trying the other key',
+          );
         }
-        contents.push({ role: 'user', parts: results });
       }
     },
   };
@@ -213,9 +248,10 @@ export function createSupportProvider(
   if (env.AI_PROVIDER === 'mock') {
     return createMockSupportProvider();
   }
-  if (env.AI_PROVIDER === 'gemini' && env.AI_API_KEY && env.AI_MODEL) {
+  const apiKeys = [...new Set([env.AI_API_KEY, env.AI_API_KEY_2].filter((key) => key !== ''))];
+  if (env.AI_PROVIDER === 'gemini' && apiKeys.length > 0 && env.AI_MODEL) {
     return createGeminiSupportProvider({
-      apiKey: env.AI_API_KEY,
+      apiKeys,
       model: env.AI_MODEL,
       baseUrl: env.AI_BASE_URL,
       maxToolCalls: env.AI_MAX_TOOL_CALLS,

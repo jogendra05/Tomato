@@ -48,7 +48,7 @@ export function createHealthRouter(checkers: HealthCheckers = {}): Router {
   });
 
   router.get(
-    '/ready',
+    '/',
     asyncHandler(async (_req: Request, res: Response) => {
       const [postgres, redis, kafka] = await Promise.all([
         runCheck('postgres', checkers.postgres),

@@ -30,7 +30,7 @@ import {
 
 const ACTIVE = 'Outbox relay, dispatch, and tracking are active';
 
-/** G2-05, G2-06 and G2-11, with the built worker process. */
+/** The background jobs, with the built worker process. */
 describe('worker background loops', () => {
   let fixture: DispatchFixture;
   let observer: PrismaClient;

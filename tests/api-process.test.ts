@@ -19,7 +19,7 @@ describe('API process', () => {
     handle = undefined;
   });
 
-  it('serves /health/live without a database and reports down dependencies on /health/ready', async () => {
+  it('serves /health/live without a database and reports down dependencies on /health', async () => {
     const port = await getFreePort();
     handle = startDistProcess('api.js', isolatedProcessEnv({ PORT: String(port) }));
     await waitForOutput(handle, 'API process listening', 5000);
@@ -28,7 +28,7 @@ describe('API process', () => {
     expect(live.status).toBe(200);
     expect(await live.json()).toEqual({ status: 'ok' });
 
-    const ready = await fetch(`http://127.0.0.1:${port}/health/ready`);
+    const ready = await fetch(`http://127.0.0.1:${port}/health`);
     expect(ready.status).toBe(503);
     const readyBody = (await ready.json()) as {
       status: string;

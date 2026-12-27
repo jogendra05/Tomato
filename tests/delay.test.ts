@@ -34,6 +34,44 @@ function base(overrides: Partial<DelayClassificationInput> = {}): DelayClassific
   };
 }
 
+describe('an earlier stage that was late', () => {
+  const minutesAgo = (minutes: number): Date => new Date(now.getTime() - minutes * 60_000);
+  const underway = {
+    status: 'PICKED_UP',
+    assignedRiderId: 'rider-1',
+    createdAt: minutesAgo(80),
+    acceptedAt: minutesAgo(75),
+    readyAt: minutesAgo(11),
+    assignedAt: minutesAgo(10),
+    pickedUpAt: minutesAgo(2),
+    pickupTravelMinutes: 5,
+    lastSeenAgeSeconds: 3,
+    locationFresh: true,
+    etaMinutes: 8,
+  } as const;
+
+  it('is named while the current stage is on time', () => {
+    const result = classifyOrderDelay(base(underway));
+    expect(result.reason_code).toBe('NOT_DELAYED');
+    expect(result.summary).toContain('Earlier, preparation took 64 minutes, longer than planned.');
+    expect(result.evidence).toContain('earlier_delay=preparation took 64 minutes');
+  });
+
+  it('is not mentioned when every stage was on time, or the order is over', () => {
+    const onTime = classifyOrderDelay(base({ ...underway, acceptedAt: minutesAgo(20) }));
+    expect(onTime.summary).not.toContain('Earlier');
+    expect(classifyOrderDelay(base({ ...underway, status: 'DELIVERED' })).summary).toBe(
+      'The order has been delivered.',
+    );
+  });
+
+  it('does not hide a stage that is late now', () => {
+    expect(classifyOrderDelay(base({ ...underway, etaMinutes: 40 })).reason_code).toBe(
+      'DELIVERY_TRAVEL',
+    );
+  });
+});
+
 describe('delay classifier', () => {
   it('classifies unpaid orders beyond the payment wait as PAYMENT_PENDING', () => {
     expect(

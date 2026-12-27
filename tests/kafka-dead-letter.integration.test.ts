@@ -20,7 +20,7 @@ import {
 } from './helpers/dispatch.js';
 import { seedActors, waitFor } from './helpers/integration.js';
 
-/** G2-17: messages that can never be handled, and dependencies that are down for a while. */
+/** Messages that can never be handled, and dependencies that are down for a while. */
 describe('consumer failures', () => {
   let kafka: Kafka;
   let admin: Admin;

@@ -33,7 +33,7 @@ import {
 } from './helpers/integration.js';
 import { openStream, startApi, type RunningApi, type TrackingClient } from './helpers/streams.js';
 
-/** G3-02 to G3-06 and G3-14 to G3-18: what an open tracking stream shows, and when it ends. */
+/** What an open tracking stream shows, and when it ends. */
 describe('tracking streams', () => {
   let fixture: DispatchFixture;
   let prisma: PrismaClient;
@@ -704,6 +704,21 @@ describe('tracking streams', () => {
     } finally {
       await other.close();
     }
+  });
+
+  it('answers HEAD with the headers only and opens no stream', async () => {
+    const [orderId] = await insertReadyOrders(prisma, actors, 1);
+    const head = (id: string): Promise<Response> =>
+      fetch(`${api.url}/api/orders/${id}/track`, {
+        method: 'HEAD',
+        headers: { authorization: `Bearer ${customer.token}` },
+        signal: AbortSignal.timeout(3000),
+      });
+    const response = await head(orderId!);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('text/event-stream');
+    expect(await response.text()).toBe('');
+    expect((await head(randomUUID())).status).toBe(404);
   });
 
   it('refuses a stream for an unknown order and leaves no subscriber', async () => {

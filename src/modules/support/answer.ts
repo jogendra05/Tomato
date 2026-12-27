@@ -2,7 +2,8 @@ import type { SupportReport } from './tools.js';
 
 export function detectSupportIntent(question: string): 'where' | 'late' | 'unknown' {
   const normalized = question.trim().toLowerCase();
-  if (normalized.includes('late') || normalized.includes('delay') || normalized.includes('why')) {
+  // Whole words, because "latest" and "plate" contain "late".
+  if (/\b(late|later|lateness|delay\w*|why)\b/.test(normalized)) {
     return 'late';
   }
   if (

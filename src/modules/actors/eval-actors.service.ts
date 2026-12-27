@@ -9,12 +9,8 @@ import {
   REDIS_GEO_MIN_LATITUDE,
   wrapLongitude,
 } from '../../shared/geo/coordinates.js';
+import { DEMO_MENU_ITEMS } from './demo-menu.js';
 import type { EvalActorsRequest, EvalActorsResponse } from './eval-actors.schema.js';
-
-const DEMO_MENU_ITEMS = [
-  { name: 'Demo Veg Meal', pricePaise: 19900 },
-  { name: 'Demo Snack', pricePaise: 9900 },
-] as const;
 
 // Well inside the default 5 km dispatch radius, so riders placed at `near` can serve every restaurant.
 const RESTAURANT_MAX_RADIUS_KM = 2;

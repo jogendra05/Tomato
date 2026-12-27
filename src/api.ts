@@ -8,6 +8,7 @@ import { createApiHeartbeat } from './infrastructure/redis/api-heartbeat.js';
 import { createTrackingHub } from './modules/tracking/hub.js';
 import { disconnectPrisma, getPrismaClient, pingPrisma } from './shared/database/prisma.js';
 import { EnvValidationError } from './config/env.js';
+import { answerUnreadableRequests } from './shared/http/client-error.js';
 import { createLogger, setLogger } from './shared/observability/logger.js';
 import { describeStartError } from './shared/process/start-error.js';
 import { registerShutdownHooks } from './shared/process/shutdown.js';
@@ -49,6 +50,7 @@ async function main(): Promise<void> {
   });
 
   const server = createServer(app);
+  answerUnreadableRequests(server);
   const apiHeartbeat = createApiHeartbeat(redis);
   registerShutdownHooks({
     processName: 'api',

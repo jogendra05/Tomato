@@ -5,18 +5,28 @@ import type { Env } from '../../config/env.js';
 import { authenticate, requireRole } from '../../shared/auth/middleware.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
+import { riderBecameFree } from '../dispatch/wake-waiting.js';
 import { notifyOrderChanged } from '../tracking/notify.js';
 import { attachOrderEta } from '../tracking/snapshot.service.js';
 import { createOrderSchema, updateOrderStatusSchema } from './order.schema.js';
 import { createOrder, getOrder, updateOrderStatus } from './order.service.js';
-import { z } from 'zod';
+import { uuidText } from '../../shared/validation/text.js';
 
-const orderIdSchema = z.string().uuid();
+const orderIdSchema = uuidText();
+
+const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
 
 function readIdempotencyKey(headerValue: string | undefined): string {
   const key = headerValue?.trim();
-  if (!key || key.length > 128) {
+  if (!key) {
     throw new AppError(422, 'VALIDATION_ERROR', 'Idempotency-Key header is required.');
+  }
+  if (key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    throw new AppError(
+      422,
+      'VALIDATION_ERROR',
+      `Idempotency-Key must not exceed ${MAX_IDEMPOTENCY_KEY_LENGTH} characters.`,
+    );
   }
   return key;
 }
@@ -28,6 +38,7 @@ export function createOrderRouter(options: {
 }): Router {
   const router = Router();
   const auth = authenticate(options.env);
+  const { redis } = options;
 
   router.post(
     '/',
@@ -75,6 +86,11 @@ export function createOrderRouter(options: {
         req.auth,
         orderIdSchema.parse(req.params.id),
         updateOrderStatusSchema.parse(req.body),
+        (riderId) => {
+          if (redis) {
+            riderBecameFree({ prisma: options.prisma, redis, env: options.env }, riderId);
+          }
+        },
       );
       if (options.redis) {
         notifyOrderChanged(options.redis, order.id);

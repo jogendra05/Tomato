@@ -222,7 +222,7 @@ describeIntegration('M9 integrated system', () => {
   it('starts API and worker, reports live/ready, and shuts down cleanly', async () => {
     const live = await apiFetch('/health/live');
     expect(live.status).toBe(200);
-    const ready = await apiFetch('/health/ready');
+    const ready = await apiFetch('/health');
     expect(ready.status).toBe(200);
     const readyBody = (await ready.json()) as {
       checks: { postgres: string; redis: string; kafka: string };

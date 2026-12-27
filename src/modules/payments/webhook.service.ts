@@ -4,7 +4,7 @@ import type { Env } from '../../config/env.js';
 import { INTERACTIVE_TRANSACTION_OPTIONS } from '../../config/constants.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
-import { storableText } from '../../shared/validation/text.js';
+import { storableText, uuidText } from '../../shared/validation/text.js';
 import { startAcceptanceDeadline } from '../orders/acceptance-deadline.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
 import { z } from 'zod';
@@ -17,7 +17,7 @@ export const webhookSchema = z
     type: z.literal('payment.succeeded'),
     data: z
       .object({
-        order_id: z.string().uuid(),
+        order_id: uuidText(),
         amount: z.number().int().nonnegative(),
       })
       .strict(),
@@ -26,24 +26,32 @@ export const webhookSchema = z
 
 function parseSignatureHeader(headerValue: string | undefined): {
   timestamp: number;
-  signature: string;
+  signatures: string[];
 } {
   if (!headerValue) {
     throw new AppError(400, 'MALFORMED_SIGNATURE', 'Payment signature header is missing.');
   }
 
-  const parts = Object.fromEntries(
-    headerValue.split(',').map((part) => {
-      const [key, ...rest] = part.trim().split('=');
-      return [key, rest.join('=')];
-    }),
-  );
-  const timestamp = Number(parts.t);
-  const signature = parts.v1;
-  if (!Number.isInteger(timestamp) || !signature || !/^[0-9a-fA-F]+$/.test(signature)) {
+  let timestamp = Number.NaN;
+  // A sender that changes its secret signs with the old and the new one for a while.
+  const signatures: string[] = [];
+  for (const part of headerValue.split(',')) {
+    const [key, ...rest] = part.trim().split('=');
+    const value = rest.join('=');
+    if (key === 't') {
+      timestamp = Number(value);
+    } else if (key === 'v1') {
+      signatures.push(value.toLowerCase());
+    }
+  }
+  if (
+    !Number.isInteger(timestamp) ||
+    signatures.length === 0 ||
+    !signatures.every((signature) => /^[0-9a-f]+$/.test(signature))
+  ) {
     throw new AppError(400, 'MALFORMED_SIGNATURE', 'Payment signature header is invalid.');
   }
-  return { timestamp, signature: signature.toLowerCase() };
+  return { timestamp, signatures };
 }
 
 export function verifyWebhookSignature(options: {
@@ -53,23 +61,23 @@ export function verifyWebhookSignature(options: {
   toleranceSeconds: number;
   nowSeconds?: number;
 }): void {
-  const { timestamp, signature } = parseSignatureHeader(options.headerValue);
+  const { timestamp, signatures } = parseSignatureHeader(options.headerValue);
   const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
   if (Math.abs(nowSeconds - timestamp) > options.toleranceSeconds) {
     throw new AppError(401, 'UNAUTHORIZED', 'Payment signature timestamp is outside tolerance.');
-  }
-
-  // Buffer.from(hex) silently drops a trailing nibble, so check the text length, not the bytes.
-  if (signature.length !== SHA256_HEX_LENGTH) {
-    throw new AppError(401, 'UNAUTHORIZED', 'Payment signature is invalid.');
   }
 
   const expected = createHmac('sha256', options.secret)
     .update(`${timestamp}.`)
     .update(options.rawBody)
     .digest();
-  const actual = Buffer.from(signature, 'hex');
-  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+  // Buffer.from(hex) silently drops a trailing nibble, so check the text length, not the bytes.
+  const valid = signatures.some(
+    (signature) =>
+      signature.length === SHA256_HEX_LENGTH &&
+      timingSafeEqual(Buffer.from(signature, 'hex'), expected),
+  );
+  if (!valid) {
     throw new AppError(401, 'UNAUTHORIZED', 'Payment signature is invalid.');
   }
 }

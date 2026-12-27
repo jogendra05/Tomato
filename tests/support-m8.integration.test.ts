@@ -198,14 +198,19 @@ describeIntegration('M8 AI customer support', () => {
       .set('Authorization', `Bearer ${seeded.customer.token}`);
     expect(denied.status).toBe(403);
 
-    const listed = await request(seeded.app)
-      .get('/api/ops/delays')
-      .query({ page: 1, page_size: 20 })
-      .set('Authorization', `Bearer ${adminToken}`);
-    expect(listed.status).toBe(200);
-    expect(listed.body.items.some((item: { order_id: string }) => item.order_id === orderId)).toBe(
-      true,
-    );
+    // The first page also records late orders that other tests left behind, so ours can be later.
+    const listedOrders: string[] = [];
+    for (let page = 1; !listedOrders.includes(orderId); page += 1) {
+      const listed = await request(seeded.app)
+        .get('/api/ops/delays')
+        .query({ page, page_size: 100 })
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(listed.status).toBe(200);
+      expect(listed.body.items, 'the order is on no page').not.toHaveLength(0);
+      listedOrders.push(
+        ...(listed.body.items as Array<{ order_id: string }>).map((item) => item.order_id),
+      );
+    }
   });
 
   it('lets admin ask about any order and denies restaurant support access', async () => {
@@ -356,6 +361,35 @@ describeIntegration('M8 AI customer support', () => {
     expect([firstResult.status, second.status].sort()).toEqual([200, 429]);
     const busy = firstResult.status === 429 ? firstResult : second;
     expect(busy.body.error.code).toBe('SUPPORT_BUSY');
+  });
+
+  it('shows operations a late order that nobody asked about, once', async () => {
+    const env = testEnv();
+    const seeded = await seed(env);
+    const late = await createOrder(seeded.app, seeded);
+    const onTime = await createOrder(seeded.app, seeded);
+    await prisma.order.update({
+      where: { id: late },
+      data: {
+        status: 'ACCEPTED',
+        paymentStatus: 'SUCCEEDED',
+        createdAt: new Date(Date.now() - 70 * 60_000),
+        acceptedAt: new Date(Date.now() - 60 * 60_000),
+      },
+    });
+    const token = await adminToken(env);
+    for (let read = 0; read < 2; read += 1) {
+      const response = await request(seeded.app)
+        .get('/api/ops/delays')
+        .query({ page_size: 100 })
+        .set('Authorization', `Bearer ${token}`);
+      expect(response.status).toBe(200);
+      const items = response.body.items as Array<{ order_id: string; reason_code: string }>;
+      expect(items.filter((item) => item.order_id === late)).toMatchObject([
+        { reason_code: 'RESTAURANT_PREPARATION' },
+      ]);
+      expect(items.some((item) => item.order_id === onTime)).toBe(false);
+    }
   });
 
   it('filters and paginates admin delay assessments', async () => {

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { buildDeterministicAnswer, renderModelAnswer } from '../src/modules/support/answer.js';
+import {
+  buildDeterministicAnswer,
+  detectSupportIntent,
+  renderModelAnswer,
+} from '../src/modules/support/answer.js';
+import { askSchema, delaysQuerySchema } from '../src/modules/support/support.routes.js';
 import type { SupportReport } from '../src/modules/support/tools.js';
 
 function report(facts: Partial<SupportReport['facts']> = {}, needsOperator = false): SupportReport {
@@ -50,6 +55,30 @@ describe('fixed support answers', () => {
 
   it('says when an operator has to step in', () => {
     expect(buildDeterministicAnswer('Where?', report({}, true))).toContain('needs help');
+  });
+});
+
+describe('support questions', () => {
+  it.each([
+    ['Where is my latest order?', 'where'],
+    ['Where is my chocolate?', 'where'],
+    ['Is it late?', 'late'],
+    ['Has it been delayed', 'late'],
+    ['WHY so long?', 'late'],
+  ])('reads %j as %s', (question, intent) => {
+    expect(detectSupportIntent(question)).toBe(intent);
+  });
+
+  it.each(['a\0b', 'a\ud800b'])('refuses unsupported characters in %j', (question) => {
+    const order_id = '7a0f3c1e-6d0b-4b53-9a53-0d6a3c1f2b11';
+    expect(askSchema.safeParse({ order_id, question }).success).toBe(false);
+    expect(askSchema.safeParse({ order_id, question: 'Where? 🍅' }).success).toBe(true);
+  });
+
+  it('takes delay filters with a time zone offset', () => {
+    const { from } = delaysQuerySchema.parse({ from: '2026-01-01T05:30:00+05:30' });
+    expect(new Date(from!).toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    expect(delaysQuerySchema.safeParse({ from: '2026-01-01T05:30:00' }).success).toBe(false);
   });
 });
 

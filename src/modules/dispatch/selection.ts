@@ -70,7 +70,7 @@ export const BATCH_TRIED = Prisma.sql`
  * point. It continues on the other side of the 180th meridian, and spans all longitudes if the
  * circle contains a pole.
  */
-function isNear(point: Coordinates, km: number): Prisma.Sql {
+export function isNear(point: Coordinates, km: number): Prisma.Sql {
   const angle = km / EARTH_RADIUS_KM;
   const lat = (angle * 180) / Math.PI;
   const inLatitude = Prisma.sql`re.lat BETWEEN ${point.lat - lat} AND ${point.lat + lat}`;

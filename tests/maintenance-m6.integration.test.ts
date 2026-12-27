@@ -23,7 +23,7 @@ import { postOffer, seedActors, waitFor, type SeededActors } from './helpers/int
 
 const DAY_SECONDS = 24 * 60 * 60;
 
-/** G2-10: removal of old rider locations and repair of rider load counters. */
+/** Removal of old rider locations and repair of rider load counters. */
 describe('maintenance', () => {
   let fixture: DispatchFixture;
   let app: ReturnType<typeof createApp>;

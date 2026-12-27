@@ -32,6 +32,7 @@
     "outbox:redrive": "node dist/cli/redrive-outbox.js",
     "order:redrive": "node dist/cli/redrive-order.js",
     "db:cleanup": "node dist/cli/cleanup-database.js",
+    "seed:demo": "node dist/cli/seed-demo.js",
     "simulate": "tsx scripts/simulate-load.ts"
   },
   "prisma": {

@@ -1,4 +1,4 @@
-import type { Order, PrismaClient } from '@prisma/client';
+import type { Order, Prisma, PrismaClient } from '@prisma/client';
 import type { Redis } from 'ioredis';
 import type { Env } from '../../config/env.js';
 import { AppError } from '../../shared/errors/app-error.js';
@@ -18,6 +18,12 @@ export const SUPPORT_TOOL_NAMES = [
   'get_latest_rider_location',
   'classify_order_delay',
 ] as const;
+
+/** Orders checked for one reading of the operations list, and how old they may be. */
+const MAX_LATE_PAID_ORDERS = 500;
+const LATE_PAID_MAX_AGE_MS = 24 * 3_600_000;
+const MAX_LATE_UNPAID_ORDERS = 100;
+const LATE_UNPAID_MAX_AGE_MS = 3_600_000;
 
 export type SupportToolName = (typeof SUPPORT_TOOL_NAMES)[number];
 
@@ -76,25 +82,83 @@ async function readLocation(
   }
 }
 
+const reportInclude = {
+  restaurant: { select: { lat: true, lng: true } },
+  offers: {
+    where: { status: 'ACCEPTED' },
+    select: { acceptedAt: true, createdAt: true, pickupTravelMinutes: true },
+  },
+} satisfies Prisma.OrderInclude;
+
+type ReportOrder = Prisma.OrderGetPayload<{ include: typeof reportInclude }>;
+
 /** Checks access, then reads the order from PostgreSQL and its rider's location from Redis. */
 export async function readSupportReport(options: SupportToolOptions): Promise<SupportReport> {
-  const { env } = options;
   const order = await options.prisma.order.findUnique({
     where: { id: options.orderId },
-    include: {
-      restaurant: { select: { lat: true, lng: true } },
-      offers: {
-        where: { status: 'ACCEPTED' },
-        select: { acceptedAt: true, createdAt: true, pickupTravelMinutes: true },
-      },
-    },
+    include: reportInclude,
   });
   if (!order) {
     throw new AppError(404, 'NOT_FOUND', 'The requested resource was not found.');
   }
   assertSupportAccess(options.actor, order);
 
-  const location = await readLocation(options.redis, order);
+  return buildReport(order, await readLocation(options.redis, order), options.env);
+}
+
+/**
+ * Open orders that are late now, oldest first. Paid and unpaid orders have separate limits, so that
+ * abandoned unpaid orders cannot hide the others. Orders that wait for an operator were recorded
+ * when they were handed over.
+ */
+export async function findLateOrders(
+  options: Pick<SupportToolOptions, 'prisma' | 'redis' | 'env'>,
+): Promise<Array<{ orderId: string; delay: DelayClassification }>> {
+  const now = Date.now();
+  const unpaidUntil = now - options.env.DELAY_PAYMENT_WAIT_SECONDS * 1000;
+  const [paid, unpaid] = await Promise.all([
+    options.prisma.order.findMany({
+      where: {
+        status: { notIn: ['DELIVERED', 'CANCELLED'] },
+        paymentStatus: 'SUCCEEDED',
+        opsAttentionReason: null,
+        createdAt: { gt: new Date(now - LATE_PAID_MAX_AGE_MS) },
+      },
+      include: reportInclude,
+      orderBy: { createdAt: 'asc' },
+      take: MAX_LATE_PAID_ORDERS,
+    }),
+    options.prisma.order.findMany({
+      where: {
+        status: 'PLACED',
+        paymentStatus: { not: 'SUCCEEDED' },
+        createdAt: {
+          gt: new Date(unpaidUntil - LATE_UNPAID_MAX_AGE_MS),
+          lte: new Date(unpaidUntil),
+        },
+      },
+      include: reportInclude,
+      orderBy: { createdAt: 'asc' },
+      take: MAX_LATE_UNPAID_ORDERS,
+    }),
+  ]);
+  const orders = [...paid, ...unpaid];
+  const delays = await Promise.all(
+    orders.map(async (order) => ({
+      orderId: order.id,
+      delay: buildReport(order, await readLocation(options.redis, order), options.env).delay,
+    })),
+  );
+  return delays.filter(
+    ({ delay }) => delay.reason_code !== 'NOT_DELAYED' && delay.reason_code !== 'UNKNOWN',
+  );
+}
+
+function buildReport(
+  order: ReportOrder,
+  location: RiderLocationSnapshot | null,
+  env: Env,
+): SupportReport {
   const now = new Date();
   const config = etaConfigFromEnv(env);
   const customer = { lat: order.deliveryLat, lng: order.deliveryLng };
@@ -137,7 +201,7 @@ export async function readSupportReport(options: SupportToolOptions): Promise<Su
       acceptDeadlineAt: order.acceptDeadlineAt,
       acceptedAt: order.acceptedAt,
       readyAt: order.readyAt,
-      // The second order of a batch has no time of acceptance until the rider answers it too.
+      // Older versions accepted both orders of a batch at once, the second without a time.
       assignedAt: assignment?.acceptedAt ?? assignment?.createdAt ?? null,
       pickedUpAt: order.pickedUpAt,
       lastSeenAgeSeconds: facts.last_seen_age_seconds,

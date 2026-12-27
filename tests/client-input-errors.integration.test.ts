@@ -27,7 +27,7 @@ const UNSTORABLE = [
   ['a lone low surrogate', '\udf45b'],
 ] as const;
 
-/** G1-06: bad client input is a 4xx, and server faults are never disguised as one. */
+/** Bad client input is a 4xx, and server faults are never disguised as one. */
 describe('client input errors', () => {
   let database: TempDatabase;
   let prisma: PrismaClient;

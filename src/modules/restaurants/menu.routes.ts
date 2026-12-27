@@ -1,11 +1,11 @@
 import { Router } from 'express';
 import type { PrismaClient } from '@prisma/client';
-import { z } from 'zod';
+import { uuidText } from '../../shared/validation/text.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { rethrowMappedError } from '../../shared/errors/map-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
 
-const restaurantIdSchema = z.string().uuid();
+const restaurantIdSchema = uuidText();
 
 export function createMenuRouter(prisma: PrismaClient): Router {
   const router = Router();

@@ -8,7 +8,7 @@ import { runSimulator, startFakeApi, type FakeBehaviour } from './helpers/fake-a
 
 const SECRET = 'fake-api-webhook-secret';
 
-/** G3-10: the simulator must notice a backend that breaks its promises. */
+/** The simulator must notice a backend that breaks its promises. */
 describe('simulator verdict', () => {
   async function simulate(
     behaviour: FakeBehaviour,

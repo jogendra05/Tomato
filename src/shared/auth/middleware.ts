@@ -41,7 +41,7 @@ export function requireSelf(paramName: string) {
     }
 
     const resourceId = req.params[paramName];
-    if (typeof resourceId !== 'string' || resourceId !== req.auth.userId) {
+    if (typeof resourceId !== 'string' || resourceId.toLowerCase() !== req.auth.userId) {
       next(new AppError(403, 'FORBIDDEN', 'You are not allowed to perform this action.'));
       return;
     }

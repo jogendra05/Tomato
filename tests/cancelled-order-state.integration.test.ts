@@ -20,7 +20,7 @@ import {
   type TempDatabase,
 } from './helpers/integration.js';
 
-/** G1-13: a cancelled order must not look queued, and staff must see that a refund is due. */
+/** A cancelled order must not look queued, and staff must see that a refund is due. */
 describe('cancelled orders', () => {
   let database: TempDatabase;
   let prisma: PrismaClient;

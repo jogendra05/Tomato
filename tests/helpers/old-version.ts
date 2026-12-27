@@ -4,7 +4,7 @@ import { insertOrderEvent, insertOutboxEvent } from '../../src/modules/orders/ou
 
 /**
  * What the version before batching does with offers, reduced to its reads and writes. It handles
- * every offer alone and does not know `batch_id`, `confirmed_at` or half answered batches.
+ * every offer alone and does not know `batch_id`.
  */
 type Row = {
   id: string;

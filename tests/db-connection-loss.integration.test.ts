@@ -23,7 +23,7 @@ import {
   type TempDatabase,
 } from './helpers/integration.js';
 
-/** G1-07: losing the connection mid-request is a retryable 503 and leaves nothing half done. */
+/** Losing the connection mid-request is a retryable 503 and leaves nothing half done. */
 describe('database connection lost during a write', () => {
   let database: TempDatabase;
   let prisma: PrismaClient;

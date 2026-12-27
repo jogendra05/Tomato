@@ -1,14 +1,14 @@
 import { z } from 'zod';
-import { storableText } from '../../shared/validation/text.js';
+import { storableText, uuidText } from '../../shared/validation/text.js';
 
 export const createOrderSchema = z
   .object({
-    restaurant_id: z.string().uuid(),
+    restaurant_id: uuidText(),
     items: z
       .array(
         z
           .object({
-            menu_item_id: z.string().uuid(),
+            menu_item_id: uuidText(),
             quantity: z.number().int().positive().max(50),
           })
           .strict(),

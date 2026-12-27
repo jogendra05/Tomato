@@ -19,7 +19,7 @@ import {
   type SeededActors,
 } from './helpers/integration.js';
 
-/** G2-05 (R-02): the worker hears of every write, whatever becomes of the client. */
+/** The worker hears of every write, whatever becomes of the client. */
 describe('worker wake-up after a request', () => {
   let fixture: DispatchFixture;
   let subscriber: Redis;

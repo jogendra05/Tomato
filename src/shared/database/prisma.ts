@@ -1,18 +1,23 @@
 import { PrismaClient } from '@prisma/client';
+import { DB_SOCKET_TIMEOUT_SECONDS } from '../../config/constants.js';
 import { getLogger } from '../observability/logger.js';
 
 export type PrismaProcessRole = 'api' | 'worker';
 
 let prismaClient: PrismaClient | undefined;
 
-function withConnectionLimit(databaseUrl: string, connectionLimit: number): string {
+/** Adds the pool size, and a query time limit unless the URL already sets one. */
+export function withConnectionSettings(databaseUrl: string, connectionLimit: number): string {
   try {
     const url = new URL(databaseUrl);
     url.searchParams.set('connection_limit', String(connectionLimit));
+    if (!url.searchParams.has('socket_timeout')) {
+      url.searchParams.set('socket_timeout', String(DB_SOCKET_TIMEOUT_SECONDS));
+    }
     return url.toString();
   } catch {
     const separator = databaseUrl.includes('?') ? '&' : '?';
-    return `${databaseUrl}${separator}connection_limit=${connectionLimit}`;
+    return `${databaseUrl}${separator}connection_limit=${connectionLimit}&socket_timeout=${DB_SOCKET_TIMEOUT_SECONDS}`;
   }
 }
 
@@ -25,7 +30,7 @@ export function getPrismaClient(options: {
     prismaClient = new PrismaClient({
       datasources: {
         db: {
-          url: withConnectionLimit(options.databaseUrl, options.connectionLimit),
+          url: withConnectionSettings(options.databaseUrl, options.connectionLimit),
         },
       },
       log: [],

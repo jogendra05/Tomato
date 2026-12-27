@@ -90,4 +90,18 @@ describe('auth middleware', () => {
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ id: riderId });
   });
+
+  it('ignores the case of the scheme and of UUIDs', async () => {
+    const id = 'abcdefab-cdef-4abc-8def-abcdefabcdef';
+    const token = await signAccessToken({ userId: id.toUpperCase(), role: 'RIDER' }, env, 3600);
+    const app = createAuthApp();
+    const own = await request(app).get('/rider-only').set('Authorization', `bearer ${token}`);
+    expect(own.body).toEqual({ user_id: id, role: 'RIDER' });
+    for (const path of [id, id.toUpperCase()]) {
+      const response = await request(app)
+        .get(`/riders/${path}`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(response.status).toBe(200);
+    }
+  });
 });

@@ -11,7 +11,7 @@ import { postPing, seedActors, waitFor, type SeededActors } from './helpers/inte
 
 const MICROSECONDS = 1_798_000_000_123_456;
 
-/** G2-14: every digit of a large sequence number counts. */
+/** Every digit of a large sequence number counts. */
 describe('large location sequence numbers', () => {
   let fixture: DispatchFixture;
   let subscriber: Redis;

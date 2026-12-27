@@ -12,7 +12,8 @@ import { withTransactionRetry } from '../../shared/database/transaction-retry.js
 import { getLogger } from '../../shared/observability/logger.js';
 import { notifyOrderChanged } from '../tracking/notify.js';
 import { insertOrderEvent, insertOutboxEvent } from '../orders/outbox.js';
-import { lockOfferGroup, UNCONFIRMED } from './offer-group.js';
+import { lockOffer } from './offer-lock.js';
+import { wakeWaitingOrders } from './wake-waiting.js';
 import { releaseOfferReservation } from './release.js';
 
 const PAGE_SIZE = 200;
@@ -27,9 +28,6 @@ export type ActiveOffer = {
   status: 'PENDING' | 'ACCEPTED';
   /** Local time at which the answer is due, derived from the database clock. */
   dueAtMs: number;
-  batchId: string | null;
-  /** Accepted through the other offer of its batch and not answered yet, so it can still expire. */
-  unconfirmed: boolean;
 };
 
 async function listActiveOffers(prisma: PrismaClient): Promise<ActiveOffer[]> {
@@ -43,14 +41,10 @@ async function listActiveOffers(prisma: PrismaClient): Promise<ActiveOffer[]> {
         rider_id: string;
         status: 'PENDING' | 'ACCEPTED';
         due_in_ms: number;
-        batch_id: string | null;
-        unconfirmed: boolean;
       }>
     >`
       SELECT o.id, o.order_id, o.rider_id, o.status::text AS status,
-        (EXTRACT(EPOCH FROM o.expires_at - clock_timestamp()) * 1000)::float8 AS due_in_ms,
-        o.batch_id,
-        ${UNCONFIRMED} AS unconfirmed
+        (EXTRACT(EPOCH FROM o.expires_at - clock_timestamp()) * 1000)::float8 AS due_in_ms
       FROM offers o
       INNER JOIN orders ord ON ord.id = o.order_id
       WHERE o.id > ${cursor}::uuid
@@ -66,8 +60,6 @@ async function listActiveOffers(prisma: PrismaClient): Promise<ActiveOffer[]> {
         riderId: row.rider_id,
         status: row.status,
         dueAtMs: now + row.due_in_ms,
-        batchId: row.batch_id,
-        unconfirmed: row.unconfirmed,
       })),
     );
     const last = page.at(-1);
@@ -98,56 +90,48 @@ export function needsClearing(
   env: Env,
 ): boolean {
   return (
-    ((offer.status === 'PENDING' || offer.unconfirmed) && offer.dueAtMs <= Date.now()) ||
+    (offer.status === 'PENDING' && offer.dueAtMs <= Date.now()) ||
     (presence !== null && isRiderOffline(presence, offer.riderId, env.RIDER_OFFLINE_SECONDS))
   );
 }
 
 /**
- * Ends an offer and asks for the next rider, in one transaction. Judges every offer of a batch, so
- * a timeout or an offline rider ends all that it applies to, or none. Rechecks everything under the
+ * Ends an offer and asks for the next rider, in one transaction. Rechecks everything under the
  * Order → Rider → Offer locks, because the rider may have accepted or picked up meanwhile. Returns
- * the orders that changed.
+ * whether the offer ended.
  */
 async function clearOffer(
   prisma: PrismaClient,
   target: ActiveOffer,
   rider: { offline: boolean; lastSeenMs: number | null },
-): Promise<string[]> {
+): Promise<boolean> {
   return await prisma.$transaction(async (tx) => {
-    const offers = await lockOfferGroup(tx, target.id, target.riderId);
-    const ending = offers.filter(
-      (member) =>
-        (member.status === 'PENDING' && (member.due || rider.offline)) ||
-        (member.status === 'ACCEPTED' &&
-          (rider.offline || (member.unconfirmed && member.due)) &&
-          member.orderStatus === 'READY' &&
-          member.assignedRiderId === member.riderId),
-    );
-    for (const member of ending) {
-      const pending = member.status === 'PENDING';
-      await releaseOfferReservation(tx, member, pending ? 'EXPIRED' : 'CANCELLED');
-      if (member.orderStatus !== 'READY' || (pending && member.assignedRiderId)) {
-        continue;
-      }
-      const eventType = pending ? 'dispatch.offer_expired' : 'dispatch.assignment_cleared';
-      const details = {
-        offer_id: member.id,
-        rider_id: member.riderId,
-        reason: endReason(pending && member.due, rider.offline),
-        rider_last_seen_at: rider.lastSeenMs ? new Date(rider.lastSeenMs).toISOString() : null,
-      };
-      await requeueOrder(tx, member, eventType, details);
+    const offer = await lockOffer(tx, target.id, target.riderId);
+    const pending = offer?.status === 'PENDING' && (offer.due || rider.offline);
+    const abandoned =
+      offer?.status === 'ACCEPTED' &&
+      rider.offline &&
+      offer.orderStatus === 'READY' &&
+      offer.assignedRiderId === offer.riderId;
+    if (!offer || (!pending && !abandoned)) {
+      return false;
     }
-    return ending.map((member) => member.orderId);
+    await releaseOfferReservation(tx, offer, pending ? 'EXPIRED' : 'CANCELLED');
+    if (offer.orderStatus === 'READY' && !(pending && offer.assignedRiderId)) {
+      await requeueOrder(
+        tx,
+        offer,
+        pending ? 'dispatch.offer_expired' : 'dispatch.assignment_cleared',
+        {
+          offer_id: offer.id,
+          rider_id: offer.riderId,
+          reason: pending && offer.due ? 'OFFER_TIMEOUT' : 'RIDER_OFFLINE',
+          rider_last_seen_at: rider.lastSeenMs ? new Date(rider.lastSeenMs).toISOString() : null,
+        },
+      );
+    }
+    return true;
   }, DISPATCH_TRANSACTION_OPTIONS);
-}
-
-function endReason(timedOut: boolean, riderOffline: boolean): string {
-  if (timedOut) {
-    return 'OFFER_TIMEOUT';
-  }
-  return riderOffline ? 'RIDER_OFFLINE' : 'BATCH_NOT_CONFIRMED';
 }
 
 /** Takes the rider off the order and asks for the next one. */
@@ -203,20 +187,8 @@ export async function expireDueOffers(options: {
 
   const active: ActiveOffer[] = [];
   const queue: ActiveOffer[] = [];
-  const endingBatches = new Set<string>();
   for (const offer of offers) {
-    if (!needsClearing(offer, presence, options.env)) {
-      active.push(offer);
-      continue;
-    }
-    // The offers of a batch are judged in one transaction, so one of them is enough.
-    if (offer.batchId) {
-      if (endingBatches.has(offer.batchId)) {
-        continue;
-      }
-      endingBatches.add(offer.batchId);
-    }
-    queue.push(offer);
+    (needsClearing(offer, presence, options.env) ? queue : active).push(offer);
   }
 
   let cleared = 0;
@@ -227,7 +199,7 @@ export async function expireDueOffers(options: {
       try {
         // Read again, because the rider may have pinged while other offers were being cleared.
         const latest = await tryObserveRiders(options.redis, [current.riderId]);
-        const orderIds = await withTransactionRetry('dispatch.clear_offer', () =>
+        const ended = await withTransactionRetry('dispatch.clear_offer', () =>
           clearOffer(options.prisma, current, {
             offline:
               latest !== null &&
@@ -236,9 +208,12 @@ export async function expireDueOffers(options: {
           }),
         );
         cleared += 1;
-        orderIds.forEach((orderId) => {
-          notifyOrderChanged(options.redis, orderId);
-        });
+        if (ended) {
+          notifyOrderChanged(options.redis, current.orderId);
+          await wakeWaitingOrders(options, current.riderId).catch((error: unknown) => {
+            getLogger().warn({ err: error }, 'Waiting orders were not woken');
+          });
+        }
       } catch (error: unknown) {
         failed += 1;
         getLogger().error(

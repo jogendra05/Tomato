@@ -34,7 +34,7 @@ async function runVitest(
   return { code, output: handle.stdout + handle.stderr };
 }
 
-/** G1-14: missing infrastructure must fail the integration run, never skip it. */
+/** Missing infrastructure must fail the integration run, never skip it. */
 describe('integration project without infrastructure', () => {
   it('fails and names every missing variable', async () => {
     const { code, output } = await runVitest('integration', 'orders.integration', {});

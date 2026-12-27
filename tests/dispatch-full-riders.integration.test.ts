@@ -33,7 +33,7 @@ import {
 const ROUND_TRIP_MS = 20;
 const STEP = 0.0001;
 
-/** G2-01, G2-02, G2-07 and G2-15: dispatch while the riders nearby are full. */
+/** Dispatch while the riders nearby are full. */
 describe('dispatch among full riders', () => {
   let fixture: DispatchFixture;
   let proxy: LatencyProxy;

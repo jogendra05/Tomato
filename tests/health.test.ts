@@ -24,7 +24,7 @@ describe('health', () => {
     expect(response.body).toEqual({ status: 'ok' });
   });
 
-  it('returns 200 from /health/ready when injected checkers succeed', async () => {
+  it('returns 200 from /health when injected checkers succeed', async () => {
     const app = createApp({
       checkers: {
         postgres: async () => undefined,
@@ -33,7 +33,7 @@ describe('health', () => {
       },
     });
 
-    const response = await request(app).get('/health/ready');
+    const response = await request(app).get('/health');
 
     expect(response.status).toBe(200);
     expect(response.body).toEqual({
@@ -46,9 +46,9 @@ describe('health', () => {
     });
   });
 
-  it('returns 503 from /health/ready when checkers are omitted and does not throw', async () => {
+  it('returns 503 from /health when checkers are omitted and does not throw', async () => {
     const app = createApp();
-    const response = await request(app).get('/health/ready');
+    const response = await request(app).get('/health');
 
     expect(response.status).toBe(503);
     expect(response.body).toEqual({
@@ -61,7 +61,7 @@ describe('health', () => {
     });
   });
 
-  it('returns 503 from /health/ready when a checker fails and does not throw', async () => {
+  it('returns 503 from /health when a checker fails and does not throw', async () => {
     const app = createApp({
       checkers: {
         postgres: async () => {
@@ -72,7 +72,7 @@ describe('health', () => {
       },
     });
 
-    const response = await request(app).get('/health/ready');
+    const response = await request(app).get('/health');
 
     expect(response.status).toBe(503);
     expect(response.body.status).toBe('unavailable');
@@ -83,7 +83,7 @@ describe('health', () => {
     });
   });
 
-  it('returns 503 from /health/ready when a checker hangs past the timeout', async () => {
+  it('returns 503 from /health when a checker hangs past the timeout', async () => {
     const app = createApp({
       checkers: {
         postgres: async () => undefined,
@@ -96,7 +96,7 @@ describe('health', () => {
     });
 
     const started = Date.now();
-    const response = await request(app).get('/health/ready');
+    const response = await request(app).get('/health');
     const elapsedMs = Date.now() - started;
 
     expect(response.status).toBe(503);
@@ -109,4 +109,10 @@ describe('health', () => {
     expect(elapsedMs).toBeGreaterThanOrEqual(1900);
     expect(elapsedMs).toBeLessThan(5000);
   }, 10_000);
+
+  it('no longer serves /health/ready', async () => {
+    const response = await request(createApp()).get('/health/ready');
+
+    expect(response.status).toBe(404);
+  });
 });

@@ -24,7 +24,7 @@ function limitedApp(options: { limit: number; maxTrackedClients?: number }) {
   return { clock, hit };
 }
 
-/** G1-10: the evaluator hook and webhook need minimum flood protection. */
+/** The evaluator hook and webhook need minimum flood protection. */
 describe('rate limiter', () => {
   it('limits each client, reports Retry-After and resets after the window', async () => {
     const { clock, hit } = limitedApp({ limit: 2 });

@@ -32,6 +32,7 @@ local time = redis.call('TIME')
 local nowMs = (tonumber(time[1]) * 1000) + math.floor(tonumber(time[2]) / 1000)
 
 redis.call('GEOADD', geoKey, ARGV[6], ARGV[5], riderId)
+local previousMs = redis.call('ZSCORE', lastSeenKey, riderId) or ''
 redis.call('ZADD', lastSeenKey, nowMs, riderId)
 redis.call('HSET', locationKey, 'lat', lat, 'lng', lng, 'sequence', sequence, 'received_at_ms', string.format('%.0f', nowMs))
 
@@ -44,10 +45,17 @@ local payload = cjson.encode({
 payload = string.sub(payload, 1, -2) .. ',"sequence":' .. sequence .. '}'
 redis.call('PUBLISH', channel, payload)
 
-return {1, nowMs}
+return {1, nowMs, previousMs}
 `;
 
-export type LocationUpdateResult = { accepted: true; receivedAtMs: number } | { accepted: false };
+export type LocationUpdateResult =
+  | {
+      accepted: true;
+      receivedAtMs: number;
+      /** Null for a rider who was not known, or removed after a long silence. */
+      previousSeenMs: number | null;
+    }
+  | { accepted: false };
 
 function readNumeric(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -97,7 +105,7 @@ export async function applyLocationUpdate(
     throw new Error('Redis location script returned an unexpected timestamp');
   }
 
-  return { accepted: true, receivedAtMs };
+  return { accepted: true, receivedAtMs, previousSeenMs: readNumeric(raw[2]) };
 }
 
 export async function readRiderLastSeenMs(redis: Redis, riderId: string): Promise<number | null> {

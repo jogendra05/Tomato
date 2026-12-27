@@ -6,6 +6,7 @@ import { restartRiderObservation } from '../../infrastructure/redis/rider-presen
 import { AppError } from '../../shared/errors/app-error.js';
 import { isDependencyUnavailable, rethrowMappedError } from '../../shared/errors/map-error.js';
 import { getLogger } from '../../shared/observability/logger.js';
+import { isRiderLocationFresh } from './freshness.js';
 import type { UpdateLocationRequest } from './location.schema.js';
 
 export type LocationAcceptedDto = {
@@ -51,7 +52,12 @@ export async function updateRiderLocation(
   redis: Redis,
   riderId: string,
   request: UpdateLocationRequest,
-  options: { statusCacheSeconds: number } = { statusCacheSeconds: 0 },
+  options: {
+    statusCacheSeconds: number;
+    offlineSeconds?: number;
+    /** Called for the first ping after the rider was offline. */
+    onOnline?: () => void;
+  } = { statusCacheSeconds: 0 },
 ): Promise<LocationAcceptedDto> {
   try {
     await assertActiveRider(prisma, riderId, options.statusCacheSeconds);
@@ -84,6 +90,12 @@ export async function updateRiderLocation(
         'STALE_LOCATION_UPDATE',
         'A newer or duplicate location sequence was already accepted.',
       );
+    }
+    if (
+      result.previousSeenMs === null ||
+      !isRiderLocationFresh(result.previousSeenMs, result.receivedAtMs, options.offlineSeconds)
+    ) {
+      options.onOnline?.();
     }
     return {
       accepted: true,

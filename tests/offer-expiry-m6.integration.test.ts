@@ -28,7 +28,7 @@ import {
 
 const WINDOW_SECONDS = 4;
 
-/** G2-04 (also R-01), G2-09, G2-13 and G2-16: when an offer or an accepted assignment may end. */
+/** When an offer or an accepted assignment may end. */
 describe('offer expiry and offline riders', () => {
   let fixture: DispatchFixture;
   let app: ReturnType<typeof createApp>;

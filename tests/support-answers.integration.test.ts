@@ -17,7 +17,7 @@ import {
 } from './helpers/dispatch.js';
 import { postStatus, seedActors, type Actor, type SeededActors } from './helpers/integration.js';
 
-/** G3-08 and G3-20 to G3-22: support over HTTP when Redis or the model misbehaves. */
+/** Support over HTTP when Redis or the model misbehaves. */
 describe('support answers', () => {
   let fixture: DispatchFixture;
   let prisma: PrismaClient;

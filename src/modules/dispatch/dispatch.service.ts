@@ -55,6 +55,8 @@ type DispatchInput = {
   eventId?: string;
   /** `retry_at` of that event: the retry it stands for. Missing for an immediate request. */
   retryAt?: string;
+  /** The retry was brought forward because a rider became free. It never uses up an attempt. */
+  early?: boolean;
 };
 
 function isDispatchable(order: OrderState | undefined): order is OrderState {
@@ -126,6 +128,22 @@ async function scheduleRetry(
   },
 ): Promise<boolean> {
   const { env, order, orderId } = options;
+  const now = Date.now();
+  const planned = options.early && options.retryAt ? new Date(options.retryAt) : null;
+  if (planned && planned.getTime() > now) {
+    // An early retry that found nobody goes back to its planned time. If it only lost a race for a
+    // free rider, it tries again before, still as an early one.
+    const again = options.uncountedDelayMs === CONTENTION_RETRY_MS && now + CONTENTION_RETRY_MS;
+    const early = again !== false && again < planned.getTime();
+    await insertOutboxEvent(tx, {
+      aggregateId: orderId,
+      eventType: 'dispatch.requested',
+      payload: { order_id: orderId, retry_at: options.retryAt, ...(early && { early }) },
+      availableAt: early ? new Date(again) : planned,
+    });
+    return false;
+  }
+
   const retry = order.dispatch_attempt_count + 1;
   const delayMs =
     options.uncountedDelayMs ?? dispatchRetryDelayMs(retry, env.DISPATCH_RETRY_DELAYS_SECONDS);
@@ -137,7 +155,7 @@ async function scheduleRetry(
     return true;
   }
 
-  const availableAt = new Date(Date.now() + delayMs);
+  const availableAt = new Date(now + delayMs);
   await tx.order.updateMany({
     where: { id: orderId },
     data: {
@@ -446,6 +464,14 @@ export async function handleDispatchRequested(
         }
         const selection = explainSelection(made, plan);
         await recordOffers(tx, made, selection);
+        if (options.early && locked.dispatch_attempt_count > 0) {
+          // If this offer is declined, the search after it counts again and takes this place, so
+          // riders who come online and decline cannot use up the planned retries.
+          await tx.order.updateMany({
+            where: { id: orderId },
+            data: { dispatchAttemptCount: { decrement: 1 } },
+          });
+        }
         return { gaveUp: false, made, selection };
       }, DISPATCH_TRANSACTION_OPTIONS),
     );

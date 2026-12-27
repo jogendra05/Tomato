@@ -104,4 +104,13 @@ describe('payment webhook signature', () => {
     }
     expect(verify(`${time},v1=${signature.toUpperCase()}`, timestamp)).not.toThrow();
   });
+
+  it('accepts one valid signature among several, in any order', () => {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const [time, good] = sign(timestamp).split(',') as [string, string];
+    const other = `v1=${'0'.repeat(64)}`;
+    expect(verify(`${time},${good},${other}`, timestamp)).not.toThrow();
+    expect(verify(`${time},${other},${good}`, timestamp)).not.toThrow();
+    expect(verify(`${time},${other},${other}`, timestamp)).toThrowError(/invalid/i);
+  });
 });

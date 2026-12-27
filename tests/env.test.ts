@@ -93,4 +93,36 @@ describe('env validation', () => {
       expect(validationError.message).not.toContain('leaked-password');
     }
   });
+
+  it.each([
+    ['DATABASE_URL', 'localhost:5432/LEAKME'],
+    ['DIRECT_URL', '   '],
+    ['REDIS_URL', 'redis//:LEAKME@localhost:6379'],
+    ['KAFKA_BROKERS', 'localhost'],
+    ['KAFKA_BROKERS', 'kafka:9092,LEAKME'],
+    ['JWT_SECRET', ' '.repeat(40)],
+    ['SURGE_WEIGHT_KM', ''],
+    ['TRUST_PROXY_HOPS', ' '],
+  ])('refuses a malformed %s and names it without its value', (name, value) => {
+    let message = '';
+    try {
+      parseEnv({ ...VALID_ENV, [name]: value });
+    } catch (error: unknown) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain(name);
+    expect(message).not.toContain('LEAKME');
+  });
+
+  it('takes the usual forms of connection settings', () => {
+    const env = parseEnv({
+      ...VALID_ENV,
+      DATABASE_URL: 'postgresql://u:p%40ss@db.example:5432/tomato?sslmode=require',
+      REDIS_URL: 'rediss://:secret@cache:6380/2',
+      KAFKA_BROKERS: 'kafka-1:9092, 10.0.0.2:9093,[::1]:9092',
+      SURGE_WEIGHT_KM: '0',
+    });
+    expect(env.KAFKA_BROKERS).toHaveLength(3);
+    expect(env.SURGE_WEIGHT_KM).toBe(0);
+  });
 });

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import type { PrismaClient } from '@prisma/client';
 import type { Redis } from 'ioredis';
-import { z } from 'zod';
+import { uuidText } from '../../shared/validation/text.js';
 import type { Env } from '../../config/env.js';
 import { authenticate } from '../../shared/auth/middleware.js';
 import { AppError } from '../../shared/errors/app-error.js';
@@ -17,7 +17,7 @@ import {
   writeTrackingEvent,
 } from './sse.js';
 
-const orderIdSchema = z.string().uuid();
+const orderIdSchema = uuidText();
 /** Longest delay a Node.js timer accepts, about 24 days. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -57,6 +57,19 @@ export function createTrackingRouter(options: {
       }
 
       try {
+        if (req.method === 'HEAD') {
+          // Express sends HEAD here too. It gets the same checks and headers, but no open stream.
+          await buildTrackingSnapshot({
+            prisma: options.prisma,
+            redis: options.redis,
+            env: options.env,
+            actor,
+            orderId,
+          });
+          writeSseHeaders(res);
+          res.end();
+          return;
+        }
         await options.hub.start().catch((error: unknown) =>
           rethrowMappedError(error, {
             operation: 'tracking.subscribe',

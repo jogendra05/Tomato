@@ -3,6 +3,7 @@ import type { PrismaClient } from '@prisma/client';
 import type { Redis } from 'ioredis';
 import type { Env } from '../../config/env.js';
 import { authenticate, requireRole, requireSelf } from '../../shared/auth/middleware.js';
+import { riderBecameFree } from '../dispatch/wake-waiting.js';
 import { AppError } from '../../shared/errors/app-error.js';
 import { asyncHandler } from '../../shared/http/async-handler.js';
 import { riderIdSchema, updateLocationSchema } from './location.schema.js';
@@ -29,6 +30,8 @@ export function createRiderLocationRouter(options: {
       const body = updateLocationSchema.parse(req.body);
       const result = await updateRiderLocation(options.prisma, options.redis, riderId, body, {
         statusCacheSeconds: options.env.RIDER_STATUS_CACHE_SECONDS,
+        offlineSeconds: options.env.RIDER_OFFLINE_SECONDS,
+        onOnline: () => riderBecameFree(options, riderId),
       });
       res.status(200).json(result);
     }),

@@ -8,6 +8,7 @@ import { openApiDocsHtml } from './docs/html.js';
 import { openApiDocument } from './docs/openapi.js';
 import { publishWorkerWake } from './infrastructure/outbox/wake.js';
 import { createEvalActorsRouter } from './modules/actors/eval-actors.routes.js';
+import { createAuthRouter } from './modules/auth/auth.routes.js';
 import { createOrderRouter } from './modules/orders/order.routes.js';
 import { createPaymentWebhookRouter } from './modules/payments/webhook.routes.js';
 import { createRiderOfferRouter } from './modules/dispatch/offer.routes.js';
@@ -75,6 +76,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
         windowMs: RATE_LIMIT_WINDOW_MS,
       }),
     );
+    app.use(
+      ['/api/auth/signup', '/api/auth/login'],
+      createRateLimiter({
+        limit: options.env.AUTH_RATE_LIMIT_PER_MINUTE,
+        windowMs: RATE_LIMIT_WINDOW_MS,
+      }),
+    );
     if (options.env.EVAL_ACTORS_ENABLED) {
       app.use(
         '/api/eval/actors',
@@ -112,6 +120,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   }
   if (options.env && options.prisma) {
     app.use('/api/eval', createEvalActorsRouter({ env: options.env, prisma: options.prisma }));
+    app.use('/api/auth', createAuthRouter({ env: options.env, prisma: options.prisma }));
     app.use('/api/restaurants', createMenuRouter(options.prisma));
     app.use(
       '/api/orders',
@@ -166,8 +175,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
           provider: options.supportProvider,
         }),
       );
+      app.use(
+        '/api/ops',
+        createOpsRouter({ env: options.env, prisma: options.prisma, redis: options.redis }),
+      );
     }
-    app.use('/api/ops', createOpsRouter({ env: options.env, prisma: options.prisma }));
   }
 
   app.use(notFoundHandler);

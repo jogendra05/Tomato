@@ -8,7 +8,7 @@ const known = (code: string, meta?: Record<string, unknown>) =>
   new Prisma.PrismaClientKnownRequestError('failed', { code, clientVersion: 'test', meta });
 const deadlock = known('P2010', { code: '40P01' });
 
-/** G2-18: only a transaction PostgreSQL rolled back may run again. */
+/** Only a transaction PostgreSQL rolled back may run again. */
 describe('withTransactionRetry', () => {
   it.each([
     ['a deadlock in a raw query', deadlock],

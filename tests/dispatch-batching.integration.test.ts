@@ -48,7 +48,7 @@ type Pair = {
   offers: [string, string];
 };
 
-/** Bonus feature A: two orders whose routes fit are offered to one rider together. */
+/** Two orders whose routes fit are offered to one rider together, who answers each on its own. */
 describe('order batching', () => {
   let fixture: DispatchFixture;
   let prisma: PrismaClient;
@@ -219,10 +219,7 @@ describe('order batching', () => {
     const malformed = await prisma.$queryRaw`
       SELECT batch_id FROM offers WHERE batch_id IS NOT NULL GROUP BY batch_id
       HAVING COUNT(*) <> 2 OR COUNT(DISTINCT rider_id) <> 1 OR COUNT(DISTINCT order_id) <> 2
-        OR COUNT(DISTINCT created_at) <> 1
-        -- Half accepted.
-        OR (COUNT(*) FILTER (WHERE status = 'PENDING') = 1
-          AND COUNT(*) FILTER (WHERE accepted_at IS NOT NULL) = 1)`;
+        OR COUNT(DISTINCT created_at) <> 1`;
     expect(malformed).toEqual([]);
     const misassigned = await prisma.$queryRaw`
       SELECT o.id FROM orders o
@@ -638,7 +635,7 @@ describe('order batching', () => {
         async (pair) => {
           for (const offer of await offersOf(pair.orders)) {
             expect(offer.status).toBe('ACCEPTED');
-            expect(offer.confirmedAt).not.toBeNull();
+            expect(offer.acceptedAt).not.toBeNull();
           }
           for (const orderId of pair.orders) {
             expect(await eventsOf(orderId, 'dispatch.offer_accepted')).toHaveLength(1);
@@ -648,31 +645,42 @@ describe('order batching', () => {
       );
     }, 60_000);
 
-    it('08 accept against reject of the other offer', async () => {
-      const seen = new Set<string>();
+    it('08 accepts one offer while the other one is rejected', async () => {
       await race(
-        async ({ rider, offers }, index) => {
-          // Half of the riders send the rejection first.
-          const headStart = (accepts: boolean): Promise<void> =>
-            sleep(accepts === (index % 2 === 0) ? 0 : 40);
-          const [accepted, rejected] = await Promise.all([
-            headStart(true).then(() => postOffer(api.app, rider, offers[0], 'accept')),
-            headStart(false).then(() => postOffer(api.app, rider, offers[1], 'reject')),
+        async ({ rider, offers }) => {
+          const answers = await Promise.all([
+            sleep(Math.random() * 20).then(() => postOffer(api.app, rider, offers[0], 'accept')),
+            sleep(Math.random() * 20).then(() => postOffer(api.app, rider, offers[1], 'reject')),
           ]);
-          expect(rejected.status).toBe(200);
-          seen.add(String(accepted.status));
-          expect([200, 409]).toContain(accepted.status);
+          expect(answers.map((answer) => answer.status)).toEqual([200, 200]);
+        },
+        async (pair) => {
+          expect(await statuses(pair)).toEqual(['ACCEPTED', 'REJECTED']);
+          expect(await loadOf(pair.rider.id)).toBe(1);
+          expect(await requestsOf(pair.orders[0])).toHaveLength(0);
+          expect(await requestsOf(pair.orders[1])).toHaveLength(1);
+        },
+      );
+    }, 60_000);
+
+    it('08 either accepts or rejects an offer that gets both answers at once', async () => {
+      await race(
+        async ({ rider, offers }) => {
+          const answers = await Promise.all(
+            (['accept', 'reject'] as const).map((action) =>
+              postOffer(api.app, rider, offers[0], action),
+            ),
+          );
+          expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
         },
         async (pair) => {
           const [first, second] = await statuses(pair);
-          expect(second).toBe('REJECTED');
           expect(['ACCEPTED', 'REJECTED']).toContain(first);
-          expect(await loadOf(pair.rider.id)).toBe(first === 'ACCEPTED' ? 1 : 0);
-          expect(await requestsOf(pair.orders[1])).toHaveLength(1);
+          expect(second).toBe('PENDING');
+          expect(await loadOf(pair.rider.id)).toBe(first === 'ACCEPTED' ? 2 : 1);
           expect(await requestsOf(pair.orders[0])).toHaveLength(first === 'ACCEPTED' ? 0 : 1);
         },
       );
-      expect([...seen].sort()).toEqual(['200', '409']);
     }, 60_000);
 
     it('08 accept against expiry at the deadline', async () => {
@@ -703,13 +711,12 @@ describe('order batching', () => {
             WHERE order_id = ANY(${[...pair.orders]}::uuid[])`;
           expect((await expireDueOffers({ prisma, redis, env })).failed).toBe(0);
           const result = (await statuses(pair)).join();
-          // The unanswered half of an accepted batch is given back at the same deadline.
-          expect(['ACCEPTED,CANCELLED', 'EXPIRED,EXPIRED']).toContain(result);
+          expect(['ACCEPTED,EXPIRED', 'EXPIRED,EXPIRED']).toContain(result);
           expect(await requestsOf(pair.orders[1])).toHaveLength(1);
           outcomes.push(result);
         },
       );
-      for (const result of ['ACCEPTED,CANCELLED', 'EXPIRED,EXPIRED']) {
+      for (const result of ['ACCEPTED,EXPIRED', 'EXPIRED,EXPIRED']) {
         expect(outcomes.filter((outcome) => outcome === result).length).toBeGreaterThan(1);
       }
     }, 60_000);
@@ -732,7 +739,7 @@ describe('order batching', () => {
           async (pair) => {
             const states = await statuses(pair);
             expect(states[cancelled]).toBe('CANCELLED');
-            expect(['ACCEPTED', 'PENDING']).toContain(states[1 - cancelled]);
+            expect(states[1 - cancelled]).toBe(cancelled === 1 ? 'ACCEPTED' : 'PENDING');
             expect(await loadOf(pair.rider.id)).toBe(1);
           },
         );
@@ -786,8 +793,8 @@ describe('order batching', () => {
         ),
         loop(async () => {
           await prisma.$executeRaw`
-            UPDATE offers SET expires_at = clock_timestamp() WHERE batch_id IN (
-              SELECT batch_id FROM offers WHERE batch_id IS NOT NULL ORDER BY random() LIMIT 1)`;
+            UPDATE offers SET expires_at = clock_timestamp() WHERE id IN (
+              SELECT id FROM offers WHERE status = 'PENDING' ORDER BY random() LIMIT 1)`;
           expect((await expireDueOffers({ prisma, redis, env })).failed).toBe(0);
           await sleep(100);
         }),
@@ -819,25 +826,57 @@ describe('order batching', () => {
 
   describe('answers', () => {
     it.each([0, 1] as const)(
-      '09 rejecting offer %i releases both, queues both and starts the cooldown',
+      '09 rejecting offer %i ends only that one, and the other can still be accepted',
       async (index) => {
-        const pair = await offerPair();
-        const answer = await postOffer(api.app, pair.rider, pair.offers[index], 'reject');
-        expect(answer.body).toEqual({ offer_id: pair.offers[index], status: 'REJECTED' });
-        await expectReleased(pair, 'REJECTED');
-        const again = await postOffer(api.app, pair.rider, pair.offers[1 - index]!, 'reject');
-        expect(again.status).toBe(200);
-        expect((await postOffer(api.app, pair.rider, pair.offers[0], 'accept')).status).toBe(409);
-        await expectReleased(pair, 'REJECTED');
-
-        await dispatch(pair.orders[0]);
-        await dispatch(pair.orders[1]);
-        expect(await offersOf(pair.orders)).toHaveLength(2);
-        for (const order of await readOrders(pair.orders)) {
-          expect(order.dispatchStatus).toBe('WAITING_FOR_RIDER');
+        const pair = await offerPair(2);
+        const other = index === 0 ? 1 : 0;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const answer = await postOffer(api.app, pair.rider, pair.offers[index], 'reject');
+          expect(answer.body).toEqual({ offer_id: pair.offers[index], status: 'REJECTED' });
+          expect(await loadOf(pair.rider.id)).toBe(1);
+          expect(await requestsOf(pair.orders[index])).toHaveLength(1);
         }
+        expect(await requestsOf(pair.orders[other])).toHaveLength(0);
+        expect(await listOffers(pair.rider)).toEqual([
+          { offer_id: pair.offers[other], order_id: pair.orders[other] },
+        ]);
+        expect((await postOffer(api.app, pair.rider, pair.offers[index], 'accept')).status).toBe(
+          409,
+        );
+
+        // The rejected order goes to another rider alone, while the first one still decides.
+        await dispatch(pair.orders[index]);
+        const next = (await offersOf([pair.orders[index]])).at(-1)!;
+        expect(next).toMatchObject({ status: 'PENDING', batchId: null });
+        expect(next.riderId).not.toBe(pair.rider.id);
+
+        expect((await postOffer(api.app, pair.rider, pair.offers[other], 'accept')).status).toBe(
+          200,
+        );
+        expect((await readOrders([pair.orders[other]]))[0]!.assignedRiderId).toBe(pair.rider.id);
+        expect(await loadOf(pair.rider.id)).toBe(1);
+        expect(await loadOf(next.riderId)).toBe(1);
       },
     );
+
+    it('09 the place of a rejected offer is free at once, the other one stays reserved', async () => {
+      const pair = await offerPair();
+      await postOffer(api.app, pair.rider, pair.offers[0], 'reject');
+      const more = await insertOrders(pair.actors, [
+        { delivery: { north: 3 } },
+        { delivery: { north: 3 } },
+      ]);
+      await dispatch(more[0]!);
+      await dispatch(more[1]!);
+      const offers = await offersOf(more);
+      expect(offers).toHaveLength(1);
+      expect(offers[0]).toMatchObject({ riderId: pair.rider.id, batchId: null });
+      expect(await loadOf(pair.rider.id)).toBe(2);
+      for (const id of [pair.offers[1], offers[0]!.id]) {
+        expect((await postOffer(api.app, pair.rider, id, 'accept')).status).toBe(200);
+      }
+      expect(await loadOf(pair.rider.id)).toBe(2);
+    });
 
     it('10 expiry releases both, queues both and starts the cooldown', async () => {
       const pair = await offerPair();
@@ -914,7 +953,11 @@ describe('order batching', () => {
       const pair = await offerPair();
       const [first, second] = await listOffers(pair.rider);
       expect((await postOffer(api.app, pair.rider, first!.offer_id, 'accept')).status).toBe(200);
-      expect((await readOrders([second!.order_id]))[0]!.assignedRiderId).toBe(pair.rider.id);
+      expect((await readOrders([second!.order_id]))[0]).toMatchObject({
+        assignedRiderId: null,
+        dispatchStatus: 'QUEUED',
+      });
+      expect(await loadOf(pair.rider.id)).toBe(2);
       expect(await listOffers(pair.rider)).toEqual([second]);
       expect((await postOffer(api.app, pair.rider, second!.offer_id, 'accept')).status).toBe(200);
       expect(await listOffers(pair.rider)).toEqual([]);
@@ -936,7 +979,7 @@ describe('order batching', () => {
       expect(given).toMatchObject({ assignedRiderId: null, dispatchStatus: 'QUEUED' });
       expect(await requestsOf(pair.orders[1])).toHaveLength(1);
       expect(await loadOf(pair.rider.id)).toBe(1);
-      // A confirmed offer stays final, as before.
+      // An accepted offer is final.
       expect((await postOffer(api.app, pair.rider, pair.offers[0], 'reject')).status).toBe(409);
       expect((await postStatus(api.app, pair.rider, pair.orders[1], 'PICKED_UP')).status).toBe(403);
 
@@ -946,36 +989,35 @@ describe('order batching', () => {
       expect(next.riderId).not.toBe(pair.rider.id);
     });
 
-    it('17 gives back an ignored second offer at the deadline, but not a picked up one', async () => {
-      const ignored = await offerPair();
-      const taken = await offerPair();
-      for (const pair of [ignored, taken]) {
-        await postOffer(api.app, pair.rider, pair.offers[0], 'accept');
-      }
-      expect((await postStatus(api.app, taken.rider, taken.orders[1], 'PICKED_UP')).status).toBe(
-        200,
-      );
-      expect(await listOffers(taken.rider)).toEqual([]);
+    it('17 an ignored second offer expires and goes to another rider, the first one stays', async () => {
+      const pair = await offerPair(2);
+      await postOffer(api.app, pair.rider, pair.offers[0], 'accept');
       expect((await expireDueOffers({ prisma, redis, env })).cleared).toBe(0);
       await prisma.offer.updateMany({
-        where: { orderId: { in: [...ignored.orders, ...taken.orders] } },
+        where: { orderId: { in: pair.orders } },
         data: { expiresAt: new Date(Date.now() - 1000) },
       });
       await expireDueOffers({ prisma, redis, env });
-      const [kept, given] = await readOrders(ignored.orders);
-      expect(kept!.assignedRiderId).toBe(ignored.rider.id);
-      expect(given).toMatchObject({ assignedRiderId: null, dispatchStatus: 'QUEUED' });
-      expect(await requestsOf(ignored.orders[1])).toHaveLength(1);
-      const [event] = await eventsOf(ignored.orders[1], 'dispatch.assignment_cleared');
-      expect(event!.payload).toMatchObject({ reason: 'BATCH_NOT_CONFIRMED' });
-      expect(await loadOf(ignored.rider.id)).toBe(1);
-      for (const order of await readOrders(taken.orders)) {
-        expect(order.assignedRiderId).toBe(taken.rider.id);
-      }
-      expect((await postStatus(api.app, taken.rider, taken.orders[1], 'DELIVERED')).status).toBe(
-        200,
-      );
-      expect(await loadOf(taken.rider.id)).toBe(1);
+      expect((await offersOf(pair.orders)).map((offer) => offer.status).sort()).toEqual([
+        'ACCEPTED',
+        'EXPIRED',
+      ]);
+      expect(await requestsOf(pair.orders[0])).toHaveLength(0);
+      expect(await requestsOf(pair.orders[1])).toHaveLength(1);
+      const [event] = await eventsOf(pair.orders[1], 'dispatch.offer_expired');
+      expect(event!.payload).toMatchObject({ reason: 'OFFER_TIMEOUT' });
+      expect(await loadOf(pair.rider.id)).toBe(1);
+
+      await dispatch(pair.orders[1]);
+      const next = (await offersOf([pair.orders[1]])).at(-1)!;
+      expect(next).toMatchObject({ status: 'PENDING', batchId: null });
+      const other = pair.actors.riders.find((rider) => rider.id === next.riderId)!;
+      expect(other.id).not.toBe(pair.rider.id);
+      expect((await postOffer(api.app, other, next.id, 'accept')).status).toBe(200);
+      expect((await readOrders(pair.orders)).map((order) => order.assignedRiderId)).toEqual([
+        pair.rider.id,
+        other.id,
+      ]);
     });
 
     it('17 the expiry loop of the worker ends an ignored second offer on time', async () => {
@@ -999,14 +1041,14 @@ describe('order batching', () => {
         const [first, second] = await offersOf(ids);
         expect((await postOffer(api.app, rider, first!.id, 'accept')).status).toBe(200);
         const cleared = await waitFor(
-          'the second order to be given back',
+          'the second offer to expire',
           async () => {
-            const [order] = await readOrders([second!.orderId]);
-            return order!.assignedRiderId === null && order!;
+            const [offer] = await offersOf([second!.orderId]);
+            return offer!.status === 'EXPIRED' && offer!;
           },
           5000,
         );
-        expect(cleared.dispatchStatus).toBe('QUEUED');
+        expect(cleared.reservationReleasedAt).not.toBeNull();
         expect(Date.now() - second!.expiresAt.getTime()).toBeLessThan(1000);
         expect(Date.now()).toBeGreaterThanOrEqual(second!.expiresAt.getTime());
         expect((await readOrders([first!.orderId]))[0]!.assignedRiderId).toBe(rider.id);
@@ -1106,8 +1148,7 @@ describe('order batching', () => {
       expect(late.status).toBe(409);
       expect(late.body.error.code).toBe('OFFER_NOT_AVAILABLE');
       const pickup = await postStatus(api.app, pair.rider, pair.orders[1], 'PICKED_UP');
-      expect(pickup.status).toBe(409);
-      expect(pickup.body.error.code).toBe('INVALID_ORDER_TRANSITION');
+      expect(pickup.status).toBe(403);
       // The first one has its answer, so the deadline no longer matters to it.
       expect((await postOffer(api.app, pair.rider, pair.offers[0], 'accept')).status).toBe(200);
       expect((await postStatus(api.app, pair.rider, pair.orders[0], 'PICKED_UP')).status).toBe(200);
@@ -1128,20 +1169,18 @@ describe('order batching', () => {
       expect(next.riderId).not.toBe(pair.rider.id);
     });
 
-    it('20 a pickup answers the second offer, so nothing can take the order back', async () => {
+    it('20 a pickup does not replace the answer to the second offer', async () => {
       const pair = await offerPair();
       await postOffer(api.app, pair.rider, pair.offers[0], 'accept');
-      const unanswered = await prisma.offer.findUniqueOrThrow({ where: { id: pair.offers[1] } });
-      expect(unanswered).toMatchObject({ status: 'ACCEPTED', acceptedAt: null, confirmedAt: null });
+      expect((await postStatus(api.app, pair.rider, pair.orders[1], 'PICKED_UP')).status).toBe(403);
+      expect((await postOffer(api.app, pair.rider, pair.offers[1], 'accept')).status).toBe(200);
       expect((await postStatus(api.app, pair.rider, pair.orders[1], 'PICKED_UP')).status).toBe(200);
-      const answered = await prisma.offer.findUniqueOrThrow({ where: { id: pair.offers[1] } });
-      expect(answered.acceptedAt).not.toBeNull();
       await passDeadline(pair);
       expect((await expireDueOffers({ prisma, redis, env })).cleared).toBe(0);
       expect((await postStatus(api.app, pair.rider, pair.orders[1], 'DELIVERED')).status).toBe(200);
     });
 
-    it('21 takes both accepted orders from an offline rider in one step', async () => {
+    it('21 takes both accepted orders from an offline rider', async () => {
       const pair = await offerPair();
       for (const id of pair.offers) {
         await postOffer(api.app, pair.rider, id, 'accept');
@@ -1149,10 +1188,6 @@ describe('order batching', () => {
       await goOffline(pair.rider);
       await expireDueOffers({ prisma, redis, env });
       await expectReleased(pair, 'CANCELLED');
-      // xmin is the transaction that wrote the row version.
-      const writers = await prisma.$queryRaw<Array<{ xmin: string }>>`
-        SELECT DISTINCT xmin::text FROM offers WHERE order_id = ANY(${[...pair.orders]}::uuid[])`;
-      expect(writers).toHaveLength(1);
     });
 
     it('refuses answers of another rider', async () => {
@@ -1186,7 +1221,9 @@ describe('order batching', () => {
     it('12 cancelling one order of an accepted batch keeps the other, also when picked up', async () => {
       for (const pickUpFirst of [false, true]) {
         const pair = await offerPair();
-        await postOffer(api.app, pair.rider, pair.offers[0], 'accept');
+        for (const id of pair.offers) {
+          await postOffer(api.app, pair.rider, id, 'accept');
+        }
         if (pickUpFirst) {
           await postStatus(api.app, pair.rider, pair.orders[0], 'PICKED_UP');
           expect(await cancel(pair.actors, pair.orders[0])).toBe(409);
@@ -1266,33 +1303,26 @@ describe('order batching', () => {
 
     it('18 each order has its own stream, closed by its own end', async () => {
       const pair = await offerPair();
-      const [first, second] = await Promise.all(
-        pair.orders.map(async (orderId, index) => {
-          const client = await openStream(api.url, orderId, pair.actors.customers[index]!.token);
-          clients.push(client);
-          await client.waitForEvent('the snapshot', (event) => event.event === 'snapshot');
-          return client;
-        }),
-      );
+      const [first, second] = await follow(pair);
+      const sawRider = (client: TrackingClient): Promise<unknown> =>
+        client.waitForEvent('the rider', (event) => event.data.assigned_rider_id === pair.rider.id);
       await postOffer(api.app, pair.rider, pair.offers[0], 'accept');
-      // The order accepted through the other offer is announced as well.
-      for (const client of [first!, second!]) {
-        await client.waitForEvent(
-          'the rider',
-          (event) => event.data.assigned_rider_id === pair.rider.id,
-        );
-      }
+      await sawRider(first);
+      await sleep(200);
+      expect(second.events.some((event) => event.data.assigned_rider_id)).toBe(false);
+      await postOffer(api.app, pair.rider, pair.offers[1], 'accept');
+      await sawRider(second);
       for (const status of ['PICKED_UP', 'DELIVERED']) {
         await postStatus(api.app, pair.rider, pair.orders[0], status);
       }
-      await first!.waitForEnd();
+      await first.waitForEnd();
       await sleep(300);
-      expect(second!.ended()).toBe(false);
+      expect(second.ended()).toBe(false);
       for (const status of ['PICKED_UP', 'DELIVERED']) {
         await postStatus(api.app, pair.rider, pair.orders[1], status);
       }
-      await second!.waitForEnd();
-      [first!, second!].forEach((client, index) => {
+      await second.waitForEnd();
+      [first, second].forEach((client, index) => {
         expect(client.events.every((event) => event.data.order_id === pair.orders[index])).toBe(
           true,
         );
@@ -1313,39 +1343,31 @@ describe('order batching', () => {
       return opened as [TrackingClient, TrackingClient];
     }
 
-    it('18 a customer whose order is declined stops following the rider without Kafka', async () => {
+    it('18 a customer follows the rider only once the own order is accepted', async () => {
       const pair = await offerPair();
-      const [kept, declined] = await follow(pair);
+      const [accepted, waiting] = await follow(pair);
       await postOffer(api.app, pair.rider, pair.offers[0], 'accept');
-      for (const client of [kept, declined]) {
-        await client.waitForEvent(
-          'the rider',
-          (event) => event.data.assigned_rider_id === pair.rider.id,
-        );
-      }
-      expect((await postPing(api.app, pair.rider, pair.actors.near, 1000)).status).toBe(200);
-      await declined.waitForEvent('a location', (event) => event.event === 'location');
-
-      expect((await postOffer(api.app, pair.rider, pair.offers[1], 'reject')).status).toBe(200);
-      await waitFor(
-        'the rider to be taken off the stream',
-        async () => declined.ofType('status').at(-1)?.data.assigned_rider_id === null,
-        3000,
+      await accepted.waitForEvent(
+        'the rider',
+        (event) => event.data.assigned_rider_id === pair.rider.id,
       );
-      const before = declined.ofType('location').length;
-      const keptBefore = kept.ofType('location').length;
+      expect((await postPing(api.app, pair.rider, pair.actors.near, 1000)).status).toBe(200);
+      await accepted.waitForEvent('a location', (event) => event.event === 'location');
+      expect((await postOffer(api.app, pair.rider, pair.offers[1], 'reject')).status).toBe(200);
       const later = { lat: pair.actors.near.lat + 0.01, lng: pair.actors.near.lng };
+      const before = accepted.ofType('location').length;
       expect((await postPing(api.app, pair.rider, later, 1001)).status).toBe(200);
       await waitFor(
-        'the next location of the kept order',
-        async () => kept.ofType('location').length > keptBefore,
+        'the next location of the accepted order',
+        async () => accepted.ofType('location').length > before,
         3000,
       );
       await sleep(200);
-      expect(declined.ofType('location')).toHaveLength(before);
+      expect(waiting.ofType('location')).toEqual([]);
+      expect(waiting.events.some((event) => event.data.assigned_rider_id)).toBe(false);
     });
 
-    it('18 rejecting a pending batch announces both orders without Kafka', async () => {
+    it('18 rejecting one offer announces only its order without Kafka', async () => {
       const pair = await offerPair();
       const channel = redis.duplicate();
       const hinted: string[] = [];
@@ -1359,12 +1381,11 @@ describe('order batching', () => {
           }
         });
         await postOffer(api.app, pair.rider, pair.offers[1], 'reject');
-        await waitFor('both hints', async () => hinted.length >= 2, 3000);
-        expect([...hinted].sort()).toEqual([...pair.orders].sort());
+        await waitFor('the hint', async () => hinted.length > 0, 3000);
         // Rejecting again changes nothing, so it announces nothing.
         await postOffer(api.app, pair.rider, pair.offers[1], 'reject');
         await sleep(200);
-        expect(hinted).toHaveLength(2);
+        expect(hinted).toEqual([pair.orders[1]]);
       } finally {
         channel.disconnect();
       }
@@ -1389,7 +1410,8 @@ describe('order batching', () => {
       await dispatch(a);
       const batch = await offersOf([a, partner]);
       expect(batch).toHaveLength(2);
-      await postOffer(api.app, rider, batch[0]!.id, 'reject');
+      const declined = batch.find((offer) => offer.orderId === partner)!;
+      await postOffer(api.app, rider, declined.id, 'reject');
 
       const before = (await readOrders([partner]))[0]!;
       await dispatch(partner, { retryAt: retryOf(delayed) });
@@ -1408,7 +1430,9 @@ describe('order batching', () => {
 
     it('18 an order is batched at most once per round', async () => {
       const pair = await offerPair(4);
-      await postOffer(api.app, pair.rider, pair.offers[0], 'reject');
+      for (const id of pair.offers) {
+        await postOffer(api.app, pair.rider, id, 'reject');
+      }
       const [fresh] = (await insertOrders(pair.actors, [{ delivery: { north: 3 } }])) as [string];
       await dispatch(pair.orders[0]);
       await dispatch(fresh);

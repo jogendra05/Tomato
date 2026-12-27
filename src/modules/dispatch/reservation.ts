@@ -9,7 +9,7 @@ import type { ScoredRider } from './surge.js';
  * Offers one rider can get for an order before an operator queues it again. Without a limit, a few
  * riders who ignore offers would keep an order circling for ever once their cooldown ends.
  */
-const MAX_OFFERS_PER_RIDER = 3;
+export const MAX_OFFERS_PER_RIDER = 3;
 
 /** An order whose row lock the caller holds, in the order of pickup. */
 export type OrderToOffer = {

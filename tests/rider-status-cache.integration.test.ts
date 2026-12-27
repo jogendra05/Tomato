@@ -9,7 +9,7 @@ import {
 } from './helpers/dispatch.js';
 import { postPing, seedActors } from './helpers/integration.js';
 
-/** G2-05: an optional cache saves one statement per ping, but never makes a rider eligible. */
+/** An optional cache saves one statement per ping, but never makes a rider eligible. */
 describe('rider status cache', () => {
   let fixture: DispatchFixture;
   let counting: ReturnType<typeof createCountingPrisma>;

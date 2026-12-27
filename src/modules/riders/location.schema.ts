@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { uuidText } from '../../shared/validation/text.js';
 import {
   MAX_LONGITUDE,
   MIN_LONGITUDE,
@@ -6,7 +7,7 @@ import {
   REDIS_GEO_MIN_LATITUDE,
 } from '../../shared/geo/coordinates.js';
 
-export const riderIdSchema = z.string().uuid();
+export const riderIdSchema = uuidText();
 
 export const updateLocationSchema = z
   .object({

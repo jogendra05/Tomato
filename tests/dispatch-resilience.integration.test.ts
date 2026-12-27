@@ -14,7 +14,7 @@ import {
   type Position,
 } from './helpers/batches.js';
 import { holdOrderLock, pretendLastSeen, pretendObservedFor, sleep } from './helpers/dispatch.js';
-import { postOffer, postPing, postStatus, uniqueNear, waitFor } from './helpers/integration.js';
+import { postOffer, postPing, uniqueNear, waitFor } from './helpers/integration.js';
 import { openStream } from './helpers/streams.js';
 
 /** Batches and zones when riders disappear, deadlines pass and places are unusual. */
@@ -80,10 +80,6 @@ describe('dispatch under difficult conditions', () => {
       });
       expect(await requestsOf(id)).toBe(1);
     }
-    // One transaction wrote both, so nobody can have seen one of them released alone.
-    const writers = await prisma.$queryRaw<unknown[]>`
-      SELECT DISTINCT xmin::text FROM offers WHERE id = ANY(${[...pair.offers]}::uuid[])`;
-    expect(writers).toHaveLength(1);
   }
 
   describe('riders who go offline', () => {
@@ -130,7 +126,7 @@ describe('dispatch under difficult conditions', () => {
       await goSilent(pair.rider.id);
       expect(await answer(pair, 0)).toBe(200);
       await expire();
-      expect(await world.statusesOf(pair.offers)).toEqual(['CANCELLED', 'CANCELLED']);
+      expect(await world.statusesOf(pair.offers)).toEqual(['CANCELLED', 'EXPIRED']);
       await expectBothReleased(pair);
       expect(await answer(pair, 1)).toBe(409);
     });
@@ -146,7 +142,10 @@ describe('dispatch under difficult conditions', () => {
         }
         await expire();
         expect(await answer(pair, 1)).toBe(409);
-        expect(await world.statusesOf(pair.offers)).toEqual(['CANCELLED', 'CANCELLED']);
+        expect(await world.statusesOf(pair.offers)).toEqual([
+          'CANCELLED',
+          answersFirst ? 'CANCELLED' : 'EXPIRED',
+        ]);
         await expectBothReleased(pair);
       },
     );
@@ -168,18 +167,23 @@ describe('dispatch under difficult conditions', () => {
             }
           }),
         ]);
-        const statuses = (await world.statusesOf(pair.offers)).join();
-        expect(['CANCELLED,CANCELLED', 'ACCEPTED,ACCEPTED']).toContain(statuses);
-        results.add(statuses);
-        if (statuses.startsWith('CANCELLED')) {
-          await expectBothReleased(pair);
-        } else {
-          expect(await world.loadOf(rider.id)).toBe(2);
+        // Every offer is judged on its own, so a ping in between can save one of them.
+        const statuses = await world.statusesOf(pair.offers);
+        let held = 0;
+        for (const [position, status] of statuses.entries()) {
+          results.add(status);
+          const ended = status === 'CANCELLED' || status === 'EXPIRED';
+          held += ended ? 0 : 1;
+          expect(await requestsOf(pair.orders[position]!)).toBe(ended ? 1 : 0);
+          expect((await world.readOrder(pair.orders[position]!)).assignedRiderId).toBe(
+            status === 'ACCEPTED' ? rider.id : null,
+          );
         }
+        expect(await world.loadOf(rider.id)).toBe(held);
         expect(await world.lostOrders(pair.orders)).toEqual([]);
         await world.redis.flushdb();
       }
-      expect(results).toContain('CANCELLED,CANCELLED');
+      expect(results).toContain('CANCELLED');
     }, 30_000);
 
     it('pings while the worker already waits for the locks, and can work again', async () => {
@@ -189,6 +193,10 @@ describe('dispatch under difficult conditions', () => {
       const lock = await holdOrderLock(prisma, pair.orders[1]);
       const expired = expire();
       await waitForBlockedSession();
+      await waitFor('the first order to be taken back', async () => {
+        const [first] = await world.statusesOf(pair.offers);
+        return first === 'CANCELLED';
+      });
       await world.ping(pair.rider.id, pair.near);
       await lock.release();
       await expired;
@@ -202,54 +210,47 @@ describe('dispatch under difficult conditions', () => {
     });
   });
 
-  it.each(['accept', 'pickup'] as const)(
-    'either the %s of the second order wins or its deadline, never both',
-    async (how) => {
-      const rounds = 24;
-      const riders = await world.newRiders(rounds);
-      const wins: boolean[] = [];
-      for (const [index, rider] of riders.entries()) {
-        const pair = await world.offerPair([rider]);
-        expect(await answer(pair, 0)).toBe(200);
-        // From long before to well after the deadline, most of them close to it.
-        const lead = (index - rounds / 2) * 3;
-        await world.setDeadline(pair, 60);
-        let done = false;
-        const worker = (async () => {
-          while (!done) {
-            await expire();
-          }
-        })();
-        await sleep(Math.max(0, 50 + lead));
-        const status =
-          how === 'accept'
-            ? await answer(pair, 1)
-            : (await postStatus(world.api.app, rider, pair.orders[1], 'PICKED_UP')).status;
-        await sleep(Math.max(0, 40 - lead));
-        done = true;
-        await worker;
-        await expire();
-        const won = status === 200;
-        wins.push(won);
-        if (!won) {
-          expect([403, 409]).toContain(status);
+  it('either the accept of the second offer wins or its deadline, never both', async () => {
+    const rounds = 24;
+    const riders = await world.newRiders(rounds);
+    const wins: boolean[] = [];
+    for (const [index, rider] of riders.entries()) {
+      const pair = await world.offerPair([rider]);
+      expect(await answer(pair, 0)).toBe(200);
+      // From long before to well after the deadline, most of them close to it.
+      const lead = (index - rounds / 2) * 3;
+      await world.setDeadline(pair, 60);
+      let done = false;
+      const worker = (async () => {
+        while (!done) {
+          await expire();
         }
-        const order = await world.readOrder(pair.orders[1]);
-        expect(order).toMatchObject({
-          status: won && how === 'pickup' ? 'PICKED_UP' : 'READY',
-          assignedRiderId: won ? rider.id : null,
-          dispatchStatus: won ? 'ASSIGNED' : 'QUEUED',
-        });
-        expect(await requestsOf(order.id)).toBe(won ? 0 : 1);
-        expect((await world.readOrder(pair.orders[0])).assignedRiderId).toBe(rider.id);
-        expect(await world.loadOf(rider.id)).toBe(won ? 2 : 1);
-        await world.redis.flushdb();
+      })();
+      await sleep(Math.max(0, 50 + lead));
+      const status = await answer(pair, 1);
+      await sleep(Math.max(0, 40 - lead));
+      done = true;
+      await worker;
+      await expire();
+      const won = status === 200;
+      wins.push(won);
+      if (!won) {
+        expect(status).toBe(409);
       }
-      expect(wins).toContain(true);
-      expect(wins).toContain(false);
-    },
-    30_000,
-  );
+      const order = await world.readOrder(pair.orders[1]);
+      expect(order).toMatchObject({
+        status: 'READY',
+        assignedRiderId: won ? rider.id : null,
+        dispatchStatus: won ? 'ASSIGNED' : 'QUEUED',
+      });
+      expect(await requestsOf(order.id)).toBe(won ? 0 : 1);
+      expect((await world.readOrder(pair.orders[0])).assignedRiderId).toBe(rider.id);
+      expect(await world.loadOf(rider.id)).toBe(won ? 2 : 1);
+      await world.redis.flushdb();
+    }
+    expect(wins).toContain(true);
+    expect(wins).toContain(false);
+  }, 30_000);
 
   describe('riders kept for their own zone', () => {
     /** A busy zone next to a quiet one. The middles of two neighbouring zones, 2 km apart. */

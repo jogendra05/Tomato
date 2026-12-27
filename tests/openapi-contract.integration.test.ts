@@ -42,7 +42,7 @@ function operation(method: Method, path: string) {
   return found;
 }
 
-/** G1-12: the published contract must describe the real API. */
+/** The published contract must describe the real API. */
 describe('OpenAPI contract', () => {
   let database: TempDatabase;
   let prisma: PrismaClient;
@@ -156,10 +156,10 @@ describe('OpenAPI contract', () => {
     const restaurant = actors.restaurants[0]!;
     const rider = actors.riders[0]!;
     await call({ method: 'get', path: '/health/live', status: 200 });
-    await call({ method: 'get', path: '/health/ready', status: 503 });
+    await call({ method: 'get', path: '/health', status: 503 });
     const up = async () => undefined;
     const healthy = createApp({ checkers: { postgres: up, redis: up, kafka: up } });
-    await call({ method: 'get', path: '/health/ready', status: 200, on: healthy });
+    await call({ method: 'get', path: '/health', status: 200, on: healthy });
     await call({
       method: 'post',
       path: '/api/eval/actors',
@@ -313,6 +313,30 @@ describe('OpenAPI contract', () => {
     }
   }, 30_000);
 
+  it('matches sign-up, login and the current account', async () => {
+    const signup = { method: 'post', path: '/api/auth/signup' } as const;
+    const login = { method: 'post', path: '/api/auth/login' } as const;
+    const me = { method: 'get', path: '/api/auth/me' } as const;
+    const account = { email: `${randomUUID()}@tomato.test`, password: 'secret1' };
+    const body = { ...account, role: 'RESTAURANT', lat: 1, lng: 1 };
+    await call({ ...signup, body, status: 201 });
+    await call({ ...signup, body, status: 409 });
+    for (const invalid of [
+      { ...account, role: 'ADMIN' },
+      { ...account, role: 'RESTAURANT' },
+      { ...account, role: 'CUSTOMER', capacity: 2 },
+      { ...account, role: 'RIDER', capacity: 0 },
+    ]) {
+      await call({ ...signup, body: invalid, status: 422 });
+    }
+    const session = await call({ ...login, body: account, status: 200 });
+    await call({ ...login, body: { ...account, password: 'wrong' }, status: 401 });
+    const actor = { id: session.body.user.id as string, token: session.body.token as string };
+    await call({ ...me, actor, status: 200 });
+    await call({ ...me, actor: actors.riders[0]!, status: 200 });
+    await call({ ...me, status: 401 });
+  });
+
   it('documents the errors that routes really return', async () => {
     const customer = actors.customers[0]!;
     const other = actors.customers[1]!;
@@ -373,12 +397,13 @@ describe('OpenAPI contract', () => {
         ...env,
         WEBHOOK_RATE_LIMIT_PER_MINUTE: 1,
         EVAL_RATE_LIMIT_PER_MINUTE: 1,
+        AUTH_RATE_LIMIT_PER_MINUTE: 1,
         SUPPORT_RATE_LIMIT_PER_MINUTE: 1,
       },
       prisma,
       redis,
     });
-    for (const path of ['/api/payments/webhook', '/api/eval/actors']) {
+    for (const path of ['/api/payments/webhook', '/api/eval/actors', '/api/auth/login']) {
       await request(limited).post(path).send({});
       const response = await call({ method: 'post', path, on: limited, status: 429 });
       expect(response.headers).toHaveProperty('retry-after');

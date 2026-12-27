@@ -44,7 +44,7 @@ import {
 
 const OLD = new Date('2020-01-01T00:00:00.000Z');
 
-/** G2-03, G2-05 and G2-11: outbox rows through outages, redrives and shared leases. */
+/** Outbox rows through outages, redrives and shared leases. */
 describe('outbox outages and redrive', () => {
   let fixture: DispatchFixture;
   let kafka: Kafka;

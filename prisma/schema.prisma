@@ -72,9 +72,23 @@ model User {
   customer           Customer?
   restaurant         Restaurant?
   rider              Rider?
+  credential         UserCredential?
   idempotencyRecords IdempotencyRecord[]
 
   @@map("users")
+}
+
+model UserCredential {
+  userId       String   @id @map("user_id") @db.Uuid
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  name         String?
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("user_credentials")
 }
 
 model Customer {
@@ -253,8 +267,7 @@ model Offer {
   batchId                String?     @map("batch_id") @db.Uuid
   /// Planned pickup order inside the batch, 1 or 2.
   batchPosition          Int?        @map("batch_position") @db.SmallInt
-  /// Record of when the rider answered this offer of a batch. Null for single offers. Not used for
-  /// decisions: whether an answer is missing is decided by an empty acceptedAt.
+  /// No longer written. Kept for offers made by older versions.
   confirmedAt            DateTime?   @map("confirmed_at") @db.Timestamptz(6)
 
   order Order @relation(fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Restrict)

@@ -7,6 +7,7 @@ const FORMATS: Record<string, RegExp> = {
 
 const SUPPORTED_KEYWORDS = new Set([
   '$ref',
+  'oneOf',
   'type',
   'format',
   'pattern',
@@ -53,6 +54,12 @@ export function schemaProblems(
     const name = schema.$ref.replace('#/components/schemas/', '');
     const target = schemas[name];
     return target ? schemaProblems(schemas, target, value, at) : [`${at}: unknown $ref ${name}`];
+  }
+  if (Array.isArray(schema.oneOf)) {
+    const matching = (schema.oneOf as JsonSchema[]).filter(
+      (option) => schemaProblems(schemas, option, value, at).length === 0,
+    );
+    return matching.length === 1 ? [] : [`${at}: matches ${matching.length} oneOf schemas`];
   }
   if (value === null && schema.nullable === true) {
     return [];

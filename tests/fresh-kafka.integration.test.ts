@@ -32,7 +32,7 @@ import {
 const ACTIVE = 'Outbox relay, dispatch, and tracking are active';
 const PARTITIONS = 2;
 
-/** G1-01: the first deployment has an empty broker that never auto-creates topics. */
+/** The first deployment has an empty broker that never auto-creates topics. */
 describe('worker on a new Kafka broker', () => {
   let database: TempDatabase;
   let prisma: PrismaClient;

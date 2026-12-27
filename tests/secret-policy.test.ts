@@ -33,7 +33,7 @@ function parse(overrides: NodeJS.ProcessEnv) {
   });
 }
 
-/** G1-02: published or weak secrets must never sign tokens or webhooks. */
+/** Published or weak secrets must never sign tokens or webhooks. */
 describe.each(['production', 'development'])('secret policy with NODE_ENV=%s', (NODE_ENV) => {
   it("accepts a strong JWT secret with the evaluator's fixed webhook secret", () => {
     expect(parse({ NODE_ENV }).WEBHOOK_SECRET).toBe(EVALUATOR_WEBHOOK_SECRET);

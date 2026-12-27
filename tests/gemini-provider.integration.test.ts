@@ -4,6 +4,7 @@ import type { PrismaClient } from '@prisma/client';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
+import { createGeminiSupportProvider } from '../src/modules/support/provider.js';
 import { resetSupportConcurrencyForTests } from '../src/modules/support/support.service.js';
 import {
   captureLogs,
@@ -14,12 +15,15 @@ import {
 import { seedActors, type SeededActors } from './helpers/integration.js';
 
 const API_KEY = 'secret-gemini-key-4711';
+const SECOND_KEY = 'secret-gemini-key-0815';
+const UNAVAILABLE =
+  'Our AI assistant is not available right now, so here are the latest details of your order. ';
 const QUESTION = 'Where is my order, asks Xanthippe?';
 
 type Call = { url: string; headers: IncomingHttpHeaders; body: { contents: unknown[] } };
 type Reply = { status?: number; body?: unknown; raw?: string; hang?: boolean };
 
-/** G3-09: the Gemini adapter against a local stand-in. The real service is never called. */
+/** The Gemini adapter against a local stand-in. The real service is never called. */
 describe('Gemini support provider', () => {
   let fixture: DispatchFixture;
   let prisma: PrismaClient;
@@ -197,12 +201,76 @@ describe('Gemini support provider', () => {
     const fixed = await fixedAnswer();
     replies = [reply];
     const { answer, log } = await ask();
-    expect(answer).toBe(fixed);
+    const noKeyWorks = ['rate_limited', 'rejected'].includes(reason);
+    expect(answer).toBe(noKeyWorks ? UNAVAILABLE + fixed : fixed);
     expect(calls).toHaveLength(1);
     expect(log).toContain(reason);
     for (const secret of [API_KEY, 'Xanthippe', actors.customers[0]!.token]) {
       expect(log).not.toContain(secret);
     }
+  });
+
+  const usedKeys = (): unknown[] => calls.map((call) => call.headers['x-goog-api-key']);
+
+  it.each([429, 400, 401, 403])('asks again with the second key after HTTP %i', async (status) => {
+    replies = [{ status }, says({ text: 'Hello. {STATUS}' })];
+    const { answer, log } = await ask({ AI_API_KEY_2: SECOND_KEY });
+    expect(answer).toBe('Hello. Your order is READY.');
+    expect(usedKeys()).toEqual([API_KEY, SECOND_KEY]);
+    expect(log).toContain('trying the other key');
+    expect(log).not.toContain(API_KEY);
+    expect(log).not.toContain(SECOND_KEY);
+  });
+
+  it('starts the conversation again when the quota ends in the middle of it', async () => {
+    replies = [
+      says(calling('get_order_snapshot')),
+      { status: 429 },
+      says({ text: 'Hello. {STATUS}' }),
+    ];
+    const { answer } = await ask({ AI_API_KEY_2: SECOND_KEY });
+    expect(answer).toBe('Hello. Your order is READY.');
+    expect(usedKeys()).toEqual([API_KEY, API_KEY, SECOND_KEY]);
+    expect(calls[2]!.body.contents).toHaveLength(1);
+  });
+
+  it('tells the customer and gives the order details when no key works', async () => {
+    const fixed = await fixedAnswer();
+    replies = [{ status: 429 }, { status: 429 }];
+    const { answer, log } = await ask({ AI_API_KEY_2: SECOND_KEY });
+    expect(answer).toBe(UNAVAILABLE + fixed);
+    expect(usedKeys()).toEqual([API_KEY, SECOND_KEY]);
+    expect(log).toContain('rate_limited');
+  });
+
+  it('keeps the first key when the service itself is down', async () => {
+    replies = [{ status: 503 }];
+    await ask({ AI_API_KEY_2: SECOND_KEY });
+    expect(usedKeys()).toEqual([API_KEY]);
+  });
+
+  it('stays with the key that works, and returns to the first when that one ends', async () => {
+    const provider = createGeminiSupportProvider({
+      apiKeys: [API_KEY, SECOND_KEY],
+      model: 'test-model',
+      baseUrl,
+      maxToolCalls: 4,
+    });
+    const complete = async (): Promise<string> =>
+      await provider.complete({
+        question: QUESTION,
+        signal: AbortSignal.timeout(5000),
+        executeTool: async () => await Promise.resolve({}),
+      });
+    replies = [
+      { status: 429 },
+      says({ text: 'one' }),
+      says({ text: 'two' }),
+      { status: 429 },
+      says({ text: 'three' }),
+    ];
+    expect([await complete(), await complete(), await complete()]).toEqual(['one', 'two', 'three']);
+    expect(usedKeys()).toEqual([API_KEY, SECOND_KEY, SECOND_KEY, SECOND_KEY, API_KEY]);
   });
 
   it('gives up on a model that keeps calling tools', async () => {

@@ -23,7 +23,7 @@ const ROUND_TRIP_MS = 20;
 const BURST = 100;
 const API_POOL_SIZE = 5;
 
-/** G1-04: a burst must queue on the small pool of a remote database, not fail. */
+/** A burst must queue on the small pool of a remote database, not fail. */
 describe('order bursts with a slow database', () => {
   let database: TempDatabase;
   let proxy: LatencyProxy;

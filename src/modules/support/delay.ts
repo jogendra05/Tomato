@@ -40,6 +40,8 @@ export type DelayClassification = {
   confidence: number;
 };
 
+const TERMINAL: ReadonlySet<OrderStatus> = new Set(['DELIVERED', 'CANCELLED']);
+
 function minutesSince(from: Date, now: Date): number {
   return Math.max(0, (now.getTime() - from.getTime()) / 60_000);
 }
@@ -60,15 +62,56 @@ function delayed(
   return { reason_code: reasonCode, summary, evidence, confidence: 0.85 };
 }
 
+/** Finished stages of an open order that took longer than they should have. */
+function lateEarlierStages(input: DelayClassificationInput): string[] {
+  const { thresholds, acceptedAt, readyAt, assignedAt, pickedUpAt, pickupTravelMinutes } = input;
+  const late: string[] = [];
+  const check = (stage: string, from: Date | null, to: Date | null, limit: number): void => {
+    if (from && to && minutesSince(from, to) > limit) {
+      late.push(`${stage} took ${Math.floor(minutesSince(from, to))} minutes`);
+    }
+  };
+  check('preparation', acceptedAt, readyAt, thresholds.prepMinutes);
+  check('finding a rider', readyAt, assignedAt, thresholds.dispatchWaitSeconds / 60);
+  if (pickupTravelMinutes !== null) {
+    check(
+      'the pickup',
+      assignedAt,
+      pickedUpAt,
+      pickupTravelMinutes + thresholds.pickupBufferMinutes + thresholds.travelToleranceMinutes,
+    );
+  }
+  return late;
+}
+
+/**
+ * Classifies the current stage. When that one is on time but an earlier one was not, the reason code
+ * stays NOT_DELAYED, because nothing is late now, and the summary says what was.
+ */
+export function classifyOrderDelay(input: DelayClassificationInput): DelayClassification {
+  const result = classifyCurrentStage(input);
+  if (result.reason_code !== 'NOT_DELAYED' || TERMINAL.has(input.status)) {
+    return result;
+  }
+  const late = lateEarlierStages(input);
+  return late.length === 0
+    ? result
+    : {
+        ...result,
+        summary: `${result.summary} Earlier, ${late.join(' and ')}, longer than planned.`,
+        evidence: [...result.evidence, ...late.map((stage) => `earlier_delay=${stage}`)],
+      };
+}
+
 /**
  * Finds the stage that is late, by comparing how long the current stage has taken with how long it
  * should take. Travel stages use the travel time of this order, never a fixed duration.
  */
-export function classifyOrderDelay(input: DelayClassificationInput): DelayClassification {
+function classifyCurrentStage(input: DelayClassificationInput): DelayClassification {
   const { status, thresholds } = input;
   const now = input.now ?? new Date();
 
-  if (status === 'DELIVERED' || status === 'CANCELLED') {
+  if (TERMINAL.has(status)) {
     return notDelayed(
       status === 'DELIVERED' ? 'The order has been delivered.' : 'The order was cancelled.',
       [`status=${status}`],

@@ -16,7 +16,7 @@ import { VALID_ENV } from './helpers/valid-env.js';
 const MAX_DISTANCE_KM = 2;
 const POSTGRES_INT4_MAX = 2_147_483_647;
 
-/** G1-09: riders placed at `near` must be able to serve every generated restaurant. */
+/** Riders placed at `near` must be able to serve every generated restaurant. */
 describe('evaluator restaurant placement', () => {
   it.each([
     ['Mumbai', { lat: 19.076, lng: 72.8777 }],

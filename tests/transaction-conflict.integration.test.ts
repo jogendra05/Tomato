@@ -16,7 +16,7 @@ import {
   type SeededActors,
 } from './helpers/integration.js';
 
-/** G2-18: transactions that PostgreSQL rolls back because of a conflict. */
+/** Transactions that PostgreSQL rolls back because of a conflict. */
 describe('transaction conflicts in API requests', () => {
   let fixture: DispatchFixture;
   let app: ReturnType<typeof createApp>;

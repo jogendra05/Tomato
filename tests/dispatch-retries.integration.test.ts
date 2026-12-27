@@ -28,7 +28,7 @@ import { postOffer, postStatus, seedActors, type SeededActors } from './helpers/
 const DELAYS = [5, 15, 30, 60, 120];
 const STRANDED_AFTER_SECONDS = 240;
 
-/** G3-12 and G3-26: how long dispatch tries by itself, and how operators take over. */
+/** How long dispatch tries by itself, and how operators take over. */
 describe('dispatch retries', () => {
   let fixture: DispatchFixture;
   let prisma: PrismaClient;

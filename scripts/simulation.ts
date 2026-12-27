@@ -537,7 +537,7 @@ export async function runSimulation(options: SimulationOptions): Promise<Simulat
         (listed.body as { offers?: Array<{ offer_id: string; order_id: string }> } | null)
           ?.offers ?? [];
       const offers = all.filter((offer) => !ignored.has(offer.offer_id));
-      // One answer for the whole list, because offers that arrive together may belong together.
+      // By default one answer for the whole list; decideEach also mixes answers within a batch.
       const choose = (): 'accept' | 'reject' | 'ignore' => {
         const roll = decide() * 100;
         if (roll < scenario.rejectPercent) {

@@ -52,7 +52,7 @@ export async function verifyTokenWithExpiry(
     }
 
     return {
-      principal: { userId: payload.sub, role: payload.role },
+      principal: { userId: payload.sub.toLowerCase(), role: payload.role },
       expiresAtMs: payload.exp * 1000,
     };
   } catch (error: unknown) {
@@ -69,7 +69,7 @@ export function readBearerToken(headerValue: string | undefined): string {
   }
 
   const [scheme, token, extra] = headerValue.split(' ');
-  if (scheme !== 'Bearer' || !token || extra) {
+  if (scheme?.toLowerCase() !== 'bearer' || !token || extra) {
     throw new AppError(401, 'UNAUTHORIZED', 'Authentication token is invalid.');
   }
 

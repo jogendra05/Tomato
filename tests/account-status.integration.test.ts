@@ -25,7 +25,7 @@ import {
   type TempDatabase,
 } from './helpers/integration.js';
 
-/** G1-05: a token outlives deactivation, so writes must check the account itself. */
+/** A token outlives deactivation, so writes must check the account itself. */
 describe('deactivated and mismatched accounts', () => {
   let database: TempDatabase;
   let prisma: PrismaClient;

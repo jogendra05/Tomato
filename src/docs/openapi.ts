@@ -1,10 +1,12 @@
 import { DelayReasonCode, DispatchStatus, OrderStatus, PaymentStatus } from '@prisma/client';
 import { z } from 'zod';
 import { createEvalActorsRequestSchema } from '../modules/actors/eval-actors.schema.js';
+import { loginSchema, signupSchema } from '../modules/auth/auth.schema.js';
 import { createOrderSchema, updateOrderStatusSchema } from '../modules/orders/order.schema.js';
 import { webhookSchema } from '../modules/payments/webhook.service.js';
 import { updateLocationSchema } from '../modules/riders/location.schema.js';
 import { askSchema } from '../modules/support/support.routes.js';
+import { USER_ROLES } from '../shared/auth/types.js';
 
 export type JsonSchema = Record<string, unknown>;
 
@@ -142,7 +144,7 @@ export const openApiDocument: OpenApiDocument = {
         },
       },
     },
-    '/health/ready': {
+    '/health': {
       get: {
         tags: ['Health'],
         summary: 'Readiness of PostgreSQL, Redis and Kafka',
@@ -167,6 +169,50 @@ export const openApiDocument: OpenApiDocument = {
         responses: {
           '200': { description: 'Actors created', content: json('CreateActorsResponse') },
           ...errors([400, 404, 413, 415, 422, 429, 503], { 404: 'EVAL_HOOK_DISABLED' }),
+        },
+      },
+    },
+    '/api/auth/signup': {
+      post: {
+        tags: ['Authentication'],
+        summary: 'Create an account',
+        description:
+          'The email is not verified and the token works at once. A restaurant needs `lat` and `lng` and starts with two menu items. A rider may set `capacity` (default 2). Fields of another role are rejected. ADMIN accounts cannot sign up.',
+        security: publicRoute,
+        requestBody: { required: true, content: json('SignupRequest') },
+        responses: {
+          '201': { description: 'Account created', content: json('Session') },
+          ...errors([400, 409, 413, 415, 422, 429, 503], { 409: 'EMAIL_TAKEN' }),
+        },
+      },
+    },
+    '/api/auth/login': {
+      post: {
+        tags: ['Authentication'],
+        summary: 'Log in with email and password',
+        description:
+          'Shares its rate limit with sign-up: 60 requests per IP and minute by default.',
+        security: publicRoute,
+        requestBody: { required: true, content: json('LoginRequest') },
+        responses: {
+          '200': { description: 'Logged in', content: json('Session') },
+          ...errors([400, 401, 413, 415, 422, 429, 503], {
+            401: 'INVALID_CREDENTIALS: unknown email, wrong password or inactive account',
+          }),
+        },
+      },
+    },
+    '/api/auth/me': {
+      get: {
+        tags: ['Authentication'],
+        summary: 'Read the account of the token',
+        description: 'Any role. Evaluation actors have no email and no name.',
+        security: bearer,
+        responses: {
+          '200': { description: 'Current account', content: json('CurrentUser') },
+          ...errors([401, 503], {
+            401: 'Missing, invalid or expired token, or an account that is missing or inactive',
+          }),
         },
       },
     },
@@ -296,7 +342,7 @@ export const openApiDocument: OpenApiDocument = {
         tags: ['Riders'],
         summary: 'List offers to answer',
         description:
-          'Role: RIDER, own ID only. Two orders on one route may be offered together, as two entries. After one of them is accepted, the other stays listed until it is answered.',
+          'Role: RIDER, own ID only. Two orders on one route may be offered together, as two entries. Each is answered on its own and stays listed until it is answered or expires.',
         security: bearer,
         parameters: [pathId('id', 'Rider ID')],
         responses: {
@@ -310,7 +356,7 @@ export const openApiDocument: OpenApiDocument = {
         tags: ['Riders'],
         summary: 'Accept an offer',
         description:
-          'Role: RIDER, own ID only. Repeating a successful accept is safe. For two orders offered together, accepting one assigns both.',
+          'Role: RIDER, own ID only. Repeating a successful accept is safe. For two orders offered together, only the accepted one is assigned; the other can still be accepted until it expires.',
         security: bearer,
         parameters: [pathId('id', 'Rider ID'), pathId('offerId', 'Offer ID')],
         responses: {
@@ -325,7 +371,7 @@ export const openApiDocument: OpenApiDocument = {
         tags: ['Riders'],
         summary: 'Reject an offer',
         description:
-          'Role: RIDER, own ID only. While both are pending, two orders offered together are rejected together. If the other one was accepted, only this order is given back.',
+          'Role: RIDER, own ID only. For two orders offered together, only this one is given back.',
         security: bearer,
         parameters: [pathId('id', 'Rider ID'), pathId('offerId', 'Offer ID')],
         responses: {
@@ -433,6 +479,16 @@ export const openApiDocument: OpenApiDocument = {
         restaurants: array(object({ id: uuid, token: { type: 'string' } })),
         customers: array(object({ id: uuid, token: { type: 'string' } })),
       }),
+      SignupRequest: requestSchema(signupSchema),
+      LoginRequest: requestSchema(loginSchema),
+      User: object({
+        id: uuid,
+        email: nullable({ type: 'string' }),
+        role: { type: 'string', enum: [...USER_ROLES] },
+        name: nullable({ type: 'string' }),
+      }),
+      Session: object({ token: { type: 'string' }, user: ref('User') }),
+      CurrentUser: object({ user: ref('User') }),
       Menu: object({
         items: array(
           object({

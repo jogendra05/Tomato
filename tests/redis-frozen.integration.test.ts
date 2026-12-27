@@ -13,7 +13,7 @@ import { postPing, seedActors, type SeededActors } from './helpers/integration.j
 
 const FREEZE_MS = 6000;
 
-/** G2-08: a frozen Redis keeps its sockets open and never answers. */
+/** A frozen Redis keeps its sockets open and never answers. */
 describe('frozen Redis', () => {
   let fixture: DispatchFixture;
   let redis: Redis;

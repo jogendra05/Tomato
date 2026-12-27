@@ -253,7 +253,7 @@ describe('processes killed while they work on a batch', () => {
   }, 200_000);
 
   it.each(['timeout', 'offline rider'])(
-    'a worker killed while it ends a batch after a %s releases nothing, and the next one all',
+    'a worker killed while it ends an offer after a %s leaves it whole, and the next one ends it',
     async (reason) => {
       const { prisma, redis } = world;
       const pair = await world.offerPair(await world.newRiders(1));
@@ -267,21 +267,19 @@ describe('processes killed while they work on a batch', () => {
         await pretendLastSeen(redis, [pair.rider.id], 61);
         heartbeat = setInterval(() => void reportApiAlive(redis), 1000);
       }
-      const before = await world.statusesOf(pair.offers);
+      const [, before] = await world.statusesOf(pair.offers);
       try {
-        // Offers end in the order of pickup, so the first one is already released at this point.
-        const last = await prisma.offer.findFirstOrThrow({
-          where: { orderId: { in: pair.orders }, batchPosition: 2 },
-        });
-        const gate = await closeGate(last.orderId, 'event');
+        const gate = await closeGate(pair.orders[1], 'event');
         const worker = start('worker.js');
         expect(await gate.waitForVisitor()).toEqual(
-          expect.arrayContaining(['offers', 'riders', 'orders', 'order_events', 'outbox_events']),
+          expect.arrayContaining(['offers', 'riders', 'orders', 'order_events']),
         );
         await kill(worker);
         await gate.open();
-        expect(await world.statusesOf(pair.offers)).toEqual(before);
-        expect(await world.loadOf(pair.rider.id)).toBe(2);
+        // The first offer ends in a transaction of its own, before or after the kill.
+        const [first, second] = await world.statusesOf(pair.offers);
+        expect(second).toBe(before);
+        expect(await world.loadOf(pair.rider.id)).toBe(first === before ? 2 : 1);
         await world.expectConsistent();
 
         start('worker.js');
@@ -318,17 +316,14 @@ describe('processes killed while they work on a batch', () => {
     ).status;
 
   it.each(['event', 'commit'] as const)(
-    'an API killed while a rider accepts a batch, at the %s, assigns both orders or none',
+    'an API killed while a rider accepts an offer, at the %s, assigns the order or changes nothing',
     async (at) => {
       const pair = await world.offerPair(await world.newRiders(1));
       const port = await getFreePort();
       const api = start('api.js', { PORT: String(port) });
       await waitForOutput(api, 'API process listening', 15_000);
-      const last = await world.prisma.offer.findFirstOrThrow({
-        where: { orderId: { in: pair.orders }, batchPosition: 2 },
-      });
-      const gate = await closeGate(last.orderId, at);
-      const lostAnswer = answer(`http://127.0.0.1:${port}`, pair, 0).catch(() => 'no answer');
+      const gate = await closeGate(pair.orders[1], at);
+      const lostAnswer = answer(`http://127.0.0.1:${port}`, pair, 1).catch(() => 'no answer');
       expect(await gate.waitForVisitor()).toEqual(expect.arrayContaining(['offers', 'orders']));
       await kill(api);
       expect(await lostAnswer).toBe('no answer');
@@ -336,12 +331,11 @@ describe('processes killed while they work on a batch', () => {
 
       // COMMIT had already reached PostgreSQL in the second case.
       const status = at === 'event' ? 'PENDING' : 'ACCEPTED';
-      expect(await world.statusesOf(pair.offers)).toEqual([status, status]);
-      for (const id of pair.orders) {
-        expect((await world.readOrder(id)).assignedRiderId).toBe(
-          at === 'event' ? null : pair.rider.id,
-        );
-      }
+      expect(await world.statusesOf(pair.offers)).toEqual(['PENDING', status]);
+      expect((await world.readOrder(pair.orders[0])).assignedRiderId).toBeNull();
+      expect((await world.readOrder(pair.orders[1])).assignedRiderId).toBe(
+        at === 'event' ? null : pair.rider.id,
+      );
       await world.expectConsistent();
       // The rider heard nothing and tries again.
       expect(await answer(world.api.url, pair, 0)).toBe(200);
