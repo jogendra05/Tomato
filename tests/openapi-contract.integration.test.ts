@@ -369,7 +369,7 @@ describe('OpenAPI contract', () => {
     const reused = { ...body, delivery_address: { line1: 'y', lat: 1, lng: 1 } };
     await call({ ...create, headers, body: reused, status: 409 });
     for (const invalid of [
-      { ...body, extra: true },
+      { ...body, delivery_address: { line1: 'x', lat: 91, lng: 1 } },
       { ...body, items: [] },
       { ...body, items: [{ ...body.items[0], quantity: 0 }] },
       { ...body, restaurant_id: 'nope' },
@@ -385,9 +385,10 @@ describe('OpenAPI contract', () => {
     } as const;
     await call({ ...location, body: { ...actors.near, sequence: 5 }, status: 200 });
     await call({ ...location, body: { ...actors.near, sequence: 5 }, status: 409 });
-    await call({ ...location, body: { lat: 89, lng: 0, sequence: 6 }, status: 422 });
+    await call({ ...location, body: actors.near, status: 200 });
+    await call({ ...location, body: { lat: 89, lng: 0, sequence: 7 }, status: 422 });
     await prisma.user.update({ where: { id: rider.id }, data: { isActive: false } });
-    await call({ ...location, body: { ...actors.near, sequence: 6 }, status: 404 });
+    await call({ ...location, body: { ...actors.near, sequence: 7 }, status: 404 });
     expect(operation('post', location.path).description).toMatch(/deactivated rider gets 404/i);
   });
 

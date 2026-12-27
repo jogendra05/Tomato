@@ -191,7 +191,7 @@ export const openApiDocument: OpenApiDocument = {
         tags: ['Authentication'],
         summary: 'Log in with email and password',
         description:
-          'Shares its rate limit with sign-up: 60 requests per IP and minute by default.',
+          'Shares its rate limit with sign-up: 120 requests per IP and minute by default.',
         security: publicRoute,
         requestBody: { required: true, content: json('LoginRequest') },
         responses: {
@@ -326,7 +326,7 @@ export const openApiDocument: OpenApiDocument = {
         tags: ['Riders'],
         summary: 'Send a location ping',
         description:
-          'Role: RIDER, own ID only. `sequence` must increase with every ping. A deactivated rider gets 404.',
+          'Role: RIDER, own ID only. `sequence` is optional: if sent, it must increase with every ping, otherwise pings count in the order in which they arrive. Other fields are ignored. A deactivated rider gets 404.',
         security: bearer,
         parameters: [pathId('id', 'Rider ID')],
         requestBody: { required: true, content: json('UpdateLocationRequest') },

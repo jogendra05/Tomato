@@ -73,7 +73,7 @@ export const envSchema = z
     WEBHOOK_RATE_LIMIT_PER_MINUTE: positiveInt.default(1200),
     EVAL_RATE_LIMIT_PER_MINUTE: positiveInt.default(60),
     // Sign-up and login together.
-    AUTH_RATE_LIMIT_PER_MINUTE: positiveInt.default(60),
+    AUTH_RATE_LIMIT_PER_MINUTE: positiveInt.default(120),
     // Number of trusted reverse proxies in front of the API. 0 ignores X-Forwarded-For.
     TRUST_PROXY_HOPS: nonNegativeInt.default(0),
 

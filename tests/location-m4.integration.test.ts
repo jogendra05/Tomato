@@ -157,16 +157,17 @@ describeIntegration('M4 rider location gaps', () => {
     expect(Number(stored.lat)).toBeCloseTo(19.02);
     expect(Number(stored.lng)).toBeCloseTo(72.82);
 
-    const missingSequence = await request(app)
+    const withoutSequence = await request(app)
       .post(`/api/riders/${riderId}/location`)
       .set('Authorization', `Bearer ${token}`)
       .send({ lat: 19.076, lng: 72.8777 });
-    expect(missingSequence.status).toBe(422);
+    expect(withoutSequence.status).toBe(200);
+    expect(withoutSequence.body.sequence).toBe(22);
 
     const badLng = await request(app)
       .post(`/api/riders/${riderId}/location`)
       .set('Authorization', `Bearer ${token}`)
-      .send({ lat: 19.076, lng: -181, sequence: 22 });
+      .send({ lat: 19.076, lng: -181, sequence: 23 });
     expect(badLng.status).toBe(422);
   });
 });

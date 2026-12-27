@@ -100,7 +100,7 @@ export async function updateRiderLocation(
     return {
       accepted: true,
       received_at: new Date(result.receivedAtMs).toISOString(),
-      sequence: request.sequence,
+      sequence: result.sequence,
     };
   } catch (error: unknown) {
     rethrowMappedError(error, {

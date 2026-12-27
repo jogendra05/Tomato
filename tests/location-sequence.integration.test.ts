@@ -1,4 +1,5 @@
 import { type Redis } from 'ioredis';
+import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import {
@@ -22,7 +23,7 @@ describe('large location sequence numbers', () => {
   beforeAll(async () => {
     fixture = await openDispatchFixture(10);
     app = createApp({ env: fixture.env, prisma: fixture.prisma, redis: fixture.redis });
-    actors = await seedActors(app, { riders: 5 });
+    actors = await seedActors(app, { riders: 6 });
     subscriber = fixture.redis.duplicate();
     subscriber.on('message', (_channel, message) => messages.push(message));
     await subscriber.subscribe(TRACKING_EVENTS_CHANNEL);
@@ -62,6 +63,41 @@ describe('large location sequence numbers', () => {
       [max, 409],
       [max - 1, 409],
     ]);
+  });
+
+  it('orders pings without a number by arrival, also mixed with numbered ones', async () => {
+    const rider = actors.riders[5]!;
+    const send = async (body: object) =>
+      await request(app)
+        .post(`/api/riders/${rider.id}/location`)
+        .set('Authorization', `Bearer ${rider.token}`)
+        .send(body);
+    const { lat, lng } = actors.near;
+    const answers: Array<[number, unknown]> = [];
+    for (const body of [
+      { lat, lng },
+      { lat: lat + 0.001, lng, speed: 20, timestamp: 'now' },
+      { lat, lng, sequence: 2 },
+      { lat, lng, sequence: MICROSECONDS },
+      { lat: lat + 0.002, lng },
+    ]) {
+      const response = await send(body);
+      answers.push([response.status, response.body.sequence]);
+    }
+    expect(answers).toEqual([
+      [200, 1],
+      [200, 2],
+      [409, undefined],
+      [200, MICROSECONDS],
+      [200, MICROSECONDS + 1],
+    ]);
+    const stored = await readRiderLocation(fixture.redis, rider.id);
+    expect(stored).toMatchObject({ lat: lat + 0.002, sequence: MICROSECONDS + 1 });
+
+    // Pings at the same moment are all accepted, each with its own number.
+    const together = await Promise.all(Array.from({ length: 10 }, () => send({ lat, lng })));
+    expect(together.map((response) => response.status)).toEqual(Array(10).fill(200));
+    expect(new Set(together.map((response) => response.body.sequence as number)).size).toBe(10);
   });
 
   it('compares numbers, not text, when the digit count changes', async () => {

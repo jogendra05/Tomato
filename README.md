@@ -150,7 +150,7 @@ curl -X POST http://127.0.0.1:3000/api/eval/actors -H 'Content-Type: application
 | `POST /api/orders/:id/status`                 | Restaurant, rider, customer, admin | Only legal steps; others answer `409`                    |
 | `GET /api/orders/:id`                         | The order's parties, admin         | Has `id`, `status`, `total`, ETA                         |
 | `GET /api/orders/:id/track`                   | The order's parties, admin         | SSE, see below                                           |
-| `POST /api/riders/:id/location`               | That rider                         | `lat`, `lng`, `sequence`; `sequence` must rise           |
+| `POST /api/riders/:id/location`               | That rider                         | `lat`, `lng`; optional `sequence`, which must rise       |
 | `GET /api/riders/:id/offers`                  | That rider                         | Open offers; two orders on one route can appear together |
 | `POST /api/riders/:id/offers/:offerId/accept` | That rider                         | Within 30 seconds, then `409`; there is also `/reject`   |
 | `POST /api/payments/webhook`                  | Payment provider, signed           | No token; checks signature, age, amount and repeats      |
@@ -160,6 +160,17 @@ curl -X POST http://127.0.0.1:3000/api/eval/actors -H 'Content-Type: application
 Also: `POST /api/auth/signup`, `POST /api/auth/login`, `GET /api/auth/me`, `GET /api/restaurants/:restaurantId/menu`, `GET /api/ops/delays` (admin), `GET /health/live`, `GET /health`.
 
 Money is in paise: `19900` is ₹199.00. Errors always have the form `{"error":{"code","message","details"},"request_id"}`.
+
+**Rate limits.** Above a limit the answer is `429 RATE_LIMITED` with a `Retry-After` header:
+
+| What                       | Limit per minute | Counted per | Setting                         |
+| -------------------------- | ---------------- | ----------- | ------------------------------- |
+| Sign-up and login together | 120              | IP address  | `AUTH_RATE_LIMIT_PER_MINUTE`    |
+| Payment webhook            | 1,200            | IP address  | `WEBHOOK_RATE_LIMIT_PER_MINUTE` |
+| `POST /api/eval/actors`    | 60               | IP address  | `EVAL_RATE_LIMIT_PER_MINUTE`    |
+| `POST /api/support/ask`    | 30               | User        | `SUPPORT_RATE_LIMIT_PER_MINUTE` |
+
+The webhook limit is high on purpose, so that a rush of real payments is never refused. Orders, location pings, offers and tracking have no limit.
 
 Signing a payment webhook:
 

@@ -11,18 +11,15 @@ import { z } from 'zod';
 
 const SHA256_HEX_LENGTH = 64;
 
-export const webhookSchema = z
-  .object({
-    id: storableText(z.string().min(1).max(200)),
-    type: z.literal('payment.succeeded'),
-    data: z
-      .object({
-        order_id: uuidText(),
-        amount: z.number().int().nonnegative(),
-      })
-      .strict(),
-  })
-  .strict();
+/** Unknown fields are ignored: payment providers add new ones, such as a currency. */
+export const webhookSchema = z.object({
+  id: storableText(z.string().min(1).max(200)),
+  type: z.literal('payment.succeeded'),
+  data: z.object({
+    order_id: uuidText(),
+    amount: z.number().int().nonnegative(),
+  }),
+});
 
 function parseSignatureHeader(headerValue: string | undefined): {
   timestamp: number;

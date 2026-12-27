@@ -24,7 +24,10 @@ if stored and not string.match(stored, '^%d+$') then
   -- Earlier versions stored large sequences in rounded form, such as 1.7981884392891e+15.
   stored = string.format('%.0f', tonumber(stored) or 0)
 end
-if stored and (#stored > #sequence or (#stored == #sequence and stored >= sequence)) then
+if sequence == '' then
+  -- The rider sent none, so this ping follows the last one.
+  sequence = string.format('%.0f', (tonumber(stored) or 0) + 1)
+elseif stored and (#stored > #sequence or (#stored == #sequence and stored >= sequence)) then
   return {0, 0}
 end
 
@@ -45,7 +48,7 @@ local payload = cjson.encode({
 payload = string.sub(payload, 1, -2) .. ',"sequence":' .. sequence .. '}'
 redis.call('PUBLISH', channel, payload)
 
-return {1, nowMs, previousMs}
+return {1, nowMs, previousMs, sequence}
 `;
 
 export type LocationUpdateResult =
@@ -54,6 +57,8 @@ export type LocationUpdateResult =
       receivedAtMs: number;
       /** Null for a rider who was not known, or removed after a long silence. */
       previousSeenMs: number | null;
+      /** The rider's own number, or the next one if the ping had none. */
+      sequence: number;
     }
   | { accepted: false };
 
@@ -70,7 +75,7 @@ function readNumeric(value: unknown): number | null {
 
 export async function applyLocationUpdate(
   redis: Redis,
-  input: { riderId: string; lat: number; lng: number; sequence: number },
+  input: { riderId: string; lat: number; lng: number; sequence?: number },
 ): Promise<LocationUpdateResult> {
   const indexed = toRedisGeoPosition(input);
   const raw = await redis.eval(
@@ -83,7 +88,7 @@ export async function applyLocationUpdate(
     input.riderId,
     String(input.lat),
     String(input.lng),
-    String(input.sequence),
+    input.sequence === undefined ? '' : String(input.sequence),
     String(indexed.lat),
     String(indexed.lng),
   );
@@ -105,7 +110,12 @@ export async function applyLocationUpdate(
     throw new Error('Redis location script returned an unexpected timestamp');
   }
 
-  return { accepted: true, receivedAtMs, previousSeenMs: readNumeric(raw[2]) };
+  const sequence = readNumeric(raw[3]);
+  if (sequence === null) {
+    throw new Error('Redis location script returned an unexpected sequence');
+  }
+
+  return { accepted: true, receivedAtMs, previousSeenMs: readNumeric(raw[2]), sequence };
 }
 
 export async function readRiderLastSeenMs(redis: Redis, riderId: string): Promise<number | null> {

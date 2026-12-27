@@ -42,12 +42,21 @@ describe('location request schema', () => {
     ).toThrow();
   });
 
-  it('rejects missing fields, negative sequence, extra keys, and numeric strings', () => {
-    expect(() => updateLocationSchema.parse({ lat: 19.076, lng: 72.8777 })).toThrow();
+  it('needs only a position and ignores unknown fields', () => {
+    const position = { lat: 19.076, lng: 72.8777 };
+    expect(updateLocationSchema.parse(position)).toEqual(position);
+    expect(updateLocationSchema.parse({ ...position, sequence: 1, speed: 20 })).toEqual({
+      ...position,
+      sequence: 1,
+    });
+  });
+
+  it('rejects missing coordinates, a bad sequence and numeric strings', () => {
+    expect(() => updateLocationSchema.parse({ lat: 19.076, sequence: 1 })).toThrow();
     expect(() => updateLocationSchema.parse({ lng: 72.8777, sequence: 1 })).toThrow();
     expect(() => updateLocationSchema.parse({ lat: 19.076, lng: 72.8777, sequence: -1 })).toThrow();
     expect(() =>
-      updateLocationSchema.parse({ lat: 19.076, lng: 72.8777, sequence: 1, extra: true }),
+      updateLocationSchema.parse({ lat: 19.076, lng: 72.8777, sequence: '1' }),
     ).toThrow();
     expect(() =>
       updateLocationSchema.parse({ lat: '19.076', lng: 72.8777, sequence: 1 }),
