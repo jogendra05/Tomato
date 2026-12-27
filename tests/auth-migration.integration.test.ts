@@ -66,7 +66,7 @@ describe('migration that adds credentials', () => {
         path.join(repoRoot, 'node_modules/prisma/build/index.js'),
         ...['migrate', 'deploy', '--schema', schema],
       ],
-      { cwd: repoRoot, env: { ...process.env, DATABASE_URL: url, DIRECT_URL: url } },
+      { cwd: repoRoot, env: { ...process.env, DATABASE_URL: url } },
     );
 
   const contents = async () =>

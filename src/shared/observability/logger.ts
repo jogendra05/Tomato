@@ -27,7 +27,6 @@ export function createLogger(options?: { level?: string; name?: string }): Logge
           'JWT_SECRET',
           'WEBHOOK_SECRET',
           'DATABASE_URL',
-          'DIRECT_URL',
           'AI_API_KEY',
           'AI_API_KEY_2',
           'req.headers.authorization',

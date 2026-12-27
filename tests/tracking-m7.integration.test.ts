@@ -119,7 +119,6 @@ describeIntegration('M7 live order tracking', () => {
     env = parseEnv({
       ...VALID_ENV,
       DATABASE_URL: databaseUrl,
-      DIRECT_URL: databaseUrl,
       REDIS_URL: redisUrl,
       KAFKA_BROKERS: kafkaBrokers,
       EVAL_ACTORS_ENABLED: 'true',

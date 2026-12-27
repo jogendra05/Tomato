@@ -19,7 +19,6 @@ describe('rider location Postgres unavailable mapping', () => {
   const env = parseEnv({
     ...VALID_ENV,
     DATABASE_URL: unreachableDbUrl,
-    DIRECT_URL: unreachableDbUrl,
     REDIS_URL: redisUrl,
   });
   const app = createApp({ env, prisma, redis });

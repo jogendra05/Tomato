@@ -74,7 +74,6 @@ services:
       KAFKA_BROKERS: kafka:9092
       # No value here: taken from the host environment or .env.
       DATABASE_URL:
-      DIRECT_URL:
       JWT_SECRET:
       WEBHOOK_SECRET:
       NODE_OPTIONS: --max-old-space-size=${API_NODE_MAX_OLD_SPACE_MB:-384}
@@ -119,7 +118,6 @@ services:
       KAFKA_BROKERS: kafka:9092
       # No value here: taken from the host environment or .env.
       DATABASE_URL:
-      DIRECT_URL:
       JWT_SECRET:
       WEBHOOK_SECRET:
       NODE_OPTIONS: --max-old-space-size=${WORKER_NODE_MAX_OLD_SPACE_MB:-384}

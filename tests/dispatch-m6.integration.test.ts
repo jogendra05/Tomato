@@ -73,7 +73,6 @@ describeIntegration('M6 dispatch engine', () => {
     return parseEnv({
       ...VALID_ENV,
       DATABASE_URL: databaseUrl,
-      DIRECT_URL: databaseUrl,
       REDIS_URL: redisUrl,
       KAFKA_BROKERS: kafkaBrokers,
       EVAL_ACTORS_ENABLED: 'true',

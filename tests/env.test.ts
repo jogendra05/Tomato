@@ -96,7 +96,7 @@ describe('env validation', () => {
 
   it.each([
     ['DATABASE_URL', 'localhost:5432/LEAKME'],
-    ['DIRECT_URL', '   '],
+    ['DATABASE_URL', '   '],
     ['REDIS_URL', 'redis//:LEAKME@localhost:6379'],
     ['KAFKA_BROKERS', 'localhost'],
     ['KAFKA_BROKERS', 'kafka:9092,LEAKME'],

@@ -35,7 +35,6 @@ describeIntegration('rider location Redis unavailable mapping', () => {
     const env = parseEnv({
       ...VALID_ENV,
       DATABASE_URL: databaseUrl,
-      DIRECT_URL: databaseUrl,
       REDIS_URL: unreachableRedisUrl,
       EVAL_ACTORS_ENABLED: 'true',
     });

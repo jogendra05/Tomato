@@ -56,7 +56,6 @@ describeIntegration('M8 AI customer support', () => {
     return parseEnv({
       ...VALID_ENV,
       DATABASE_URL: databaseUrl,
-      DIRECT_URL: databaseUrl,
       REDIS_URL: redisUrl,
       EVAL_ACTORS_ENABLED: 'true',
       AI_ENABLED: 'false',

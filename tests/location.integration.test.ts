@@ -35,7 +35,6 @@ describeIntegration('rider location integration', () => {
     const env = parseEnv({
       ...VALID_ENV,
       DATABASE_URL: databaseUrl,
-      DIRECT_URL: databaseUrl,
       REDIS_URL: redisUrl,
       EVAL_ACTORS_ENABLED: 'true',
     });

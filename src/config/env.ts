@@ -37,7 +37,6 @@ export const envSchema = z
     LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
 
     DATABASE_URL: postgresUrl('DATABASE_URL'),
-    DIRECT_URL: postgresUrl('DIRECT_URL'),
     REDIS_URL: z.string().refine((value) => /^rediss?:\/\/\S+$/.test(value), {
       message: 'REDIS_URL must start with redis:// or rediss://',
     }),

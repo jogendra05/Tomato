@@ -61,7 +61,6 @@ describeIntegration('M9 integrated system', () => {
       PORT: String(port),
       LOG_LEVEL: 'info',
       DATABASE_URL: databaseUrl,
-      DIRECT_URL: databaseUrl,
       REDIS_URL: redisUrl,
       KAFKA_BROKERS: kafkaBrokers,
       JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
@@ -439,7 +438,6 @@ describeIntegration('M9 integrated system', () => {
     const env = parseEnv({
       ...VALID_ENV,
       DATABASE_URL: databaseUrl,
-      DIRECT_URL: databaseUrl,
       JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
     });
     const expired = await signAccessToken({ userId: customer.id, role: 'CUSTOMER' }, env, 1);

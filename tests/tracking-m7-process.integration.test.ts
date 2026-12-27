@@ -86,7 +86,6 @@ describeIntegration('M7 API and worker tracking path', () => {
       PORT: String(port),
       LOG_LEVEL: 'info',
       DATABASE_URL: databaseUrl,
-      DIRECT_URL: databaseUrl,
       REDIS_URL: redisUrl,
       KAFKA_BROKERS: kafkaBrokers,
       JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
@@ -234,7 +233,6 @@ describeIntegration('M7 API and worker tracking path', () => {
     const env = parseEnv({
       ...VALID_ENV,
       DATABASE_URL: databaseUrl,
-      DIRECT_URL: databaseUrl,
       REDIS_URL: redisUrl,
       KAFKA_BROKERS: kafkaBrokers,
     });

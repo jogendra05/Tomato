@@ -71,7 +71,6 @@ describe('running system', () => {
     isolatedProcessEnv({
       PORT: String(port),
       DATABASE_URL: fixture.databaseUrl,
-      DIRECT_URL: fixture.databaseUrl,
       REDIS_URL: fixture.redisUrl,
       KAFKA_BROKERS: requireTestEnv('TOMATO_TEST_KAFKA_BROKERS'),
       EVAL_ACTORS_ENABLED: 'true',

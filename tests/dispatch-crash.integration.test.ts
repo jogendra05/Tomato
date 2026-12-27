@@ -78,7 +78,6 @@ describe('processes killed while they work on a batch', () => {
       entry,
       isolatedProcessEnv({
         DATABASE_URL: world.fixture.databaseUrl,
-        DIRECT_URL: world.fixture.databaseUrl,
         REDIS_URL: world.fixture.redisUrl,
         JWT_SECRET: world.env.JWT_SECRET,
         ...env,

@@ -68,7 +68,7 @@ export async function createTempDatabase(): Promise<TempDatabase> {
       [path.join(repoRoot, 'node_modules/prisma/build/index.js'), 'migrate', 'deploy'],
       {
         cwd: repoRoot,
-        env: { ...process.env, DATABASE_URL: url.toString(), DIRECT_URL: url.toString() },
+        env: { ...process.env, DATABASE_URL: url.toString() },
       },
     );
   } catch (error: unknown) {
@@ -82,7 +82,6 @@ export function integrationEnv(databaseUrl: string, overrides: NodeJS.ProcessEnv
   return parseEnv({
     ...VALID_ENV,
     DATABASE_URL: databaseUrl,
-    DIRECT_URL: databaseUrl,
     REDIS_URL: requireTestEnv('TOMATO_TEST_REDIS_URL'),
     EVAL_ACTORS_ENABLED: 'true',
     ...overrides,

@@ -264,7 +264,6 @@ describe('sign-up and login', () => {
         PORT: String(port),
         LOG_LEVEL: 'trace',
         DATABASE_URL: database.url,
-        DIRECT_URL: database.url,
         REDIS_URL: env.REDIS_URL,
         KAFKA_BROKERS: requireTestEnv('TOMATO_TEST_KAFKA_BROKERS'),
       }),

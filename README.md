@@ -1,10 +1,75 @@
 # Tomato: food delivery backend
 
+![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white) ![Node.js 24](https://img.shields.io/badge/Node.js%2024-5FA04E?logo=nodedotjs&logoColor=white) ![Express 5](https://img.shields.io/badge/Express%205-000000?logo=express&logoColor=white) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white) ![Redis](https://img.shields.io/badge/Redis-D82C20?logo=redis&logoColor=white) ![Kafka](https://img.shields.io/badge/Kafka-231F20?logo=apachekafka&logoColor=white) ![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)
+
 A backend that takes orders, waits for payment, assigns the nearest free rider within seconds, and shows the customer the rider moving live with an ETA.
 
 It is one TypeScript codebase and one Docker image that runs as two processes: an **API** (Express) and a **worker** (dispatch, offer expiry, event publishing). PostgreSQL holds the truth, Redis holds rider locations, and Kafka is the queue between API and worker. The design and its reasons are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 **Live deployment:** <https://s9jyk-3000.aiccloud.online> · API documentation at <https://s9jyk-3000.aiccloud.online/docs>
+
+## Features
+
+All seven required modules (M1–M7), both good-to-have items (G1, G2) and the bonus features are complete.
+
+**For customers, restaurants and riders**
+
+| Feature                     | What it does                                                                                                                                                                                           | Code                               |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------- |
+| **Accounts and roles** (M1) | Sign-up and login with JWT for customers, restaurants, riders and admins. Only an admin can see other people's orders.                                                                                 | [`auth`](src/modules/auth)         |
+| **Orders** (M2)             | `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, or `CANCELLED`. Wrong steps are refused, and a repeated request never creates a second order.                                                     | [`orders`](src/modules/orders)     |
+| **Rider locations** (M3)    | Late or repeated pings never replace a newer position. A rider silent for 60 seconds gets no new offers.                                                                                               | [`riders`](src/modules/riders)     |
+| **Automatic dispatch** (M4) | Offers a ready order to a nearby free rider, who has 30 seconds to accept before the next one is asked. An order never gets two riders, and a rider never gets too many orders.                        | [`dispatch`](src/modules/dispatch) |
+| **Live tracking** (M5)      | The customer sees the rider move, with an ETA, through one open connection (SSE) instead of asking again and again.                                                                                    | [`tracking`](src/modules/tracking) |
+| **Payments** (M6)           | Signed webhook. Forged, old and repeated messages are refused, and a restaurant can accept only a paid order.                                                                                          | [`payments`](src/modules/payments) |
+| **AI support** (M7)         | Answers "Where is my order?" and "Why is it late?" from real order data. Gemini picks which facts answer the question, but the server writes them, so it cannot invent a status. Works without AI too. | [`support`](src/modules/support)   |
+
+**Beyond the basics**
+
+| Feature                          | What it does                                                                                        | Code                                                |
+| -------------------------------- | --------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| **Order batching** (bonus)       | One rider gets two orders when one route fits both and no meal travels more than 2 km extra.        | [`dispatch`](src/modules/dispatch)                  |
+| **Surge-aware dispatch** (bonus) | Keeps riders in busy zones instead of always taking the nearest one.                                | [`selection.ts`](src/modules/dispatch/selection.ts) |
+| **Rate limiting** (bonus)        | Protects login, the webhook and AI support from floods.                                             | [`rate-limit.ts`](src/shared/http/rate-limit.ts)    |
+| **Race tests** (G1)              | Many riders and orders compete at the same moment, on real PostgreSQL, Redis and Kafka.             | [`tests`](tests)                                    |
+| **Load simulator** (G2)          | Plays hundreds of orders from payment to delivery and checks every rule.                            | [`simulate-load.ts`](scripts/simulate-load.ts)      |
+| **Built for failures**           | Events are saved with the order, so a Kafka outage or a worker crash delays work but loses nothing. | [`workers`](src/workers)                            |
+
+**Load test:** 300 orders in 2 minutes with 100 simulated riders, on one laptop.
+
+|   Delivered    | Orders with two riders | Riders over capacity |       Ready to first offer       | API response (95% of requests) |
+| :------------: | :--------------------: | :------------------: | :------------------------------: | :----------------------------: |
+| **300 of 300** |         **0**          |        **0**         | **0.3 s** typical, 0.6 s at most |        **under 25 ms**         |
+
+## How it works
+
+```mermaid
+flowchart TB
+  apps["Customer, restaurant<br/>and rider apps"]
+  pay["Payment provider"]
+  api["API<br/>Express, JWT, SSE"]
+  worker["Worker<br/>dispatch, offer expiry"]
+  pg[("PostgreSQL<br/>orders, offers, events")]
+  kafka[["Kafka<br/>event queue"]]
+  redis[("Redis<br/>rider locations")]
+  ai["Gemini<br/>optional"]
+
+  apps -->|"(1) order, status, location"| api
+  pay -->|"(2) signed webhook"| api
+  api -->|"(3) change and event,<br/>one transaction"| pg
+  pg -->|"(4) new events"| kafka
+  kafka -->|"(5) order is ready"| worker
+  worker -->|"(6) find nearest riders"| redis
+  worker -->|"(7) reserve rider, create offer"| pg
+  api <-->|"(8) locations,<br/>live updates"| redis
+  api -->|"(9) live tracking, ETA"| apps
+  api -.->|"support questions"| ai
+```
+
+- The customer orders, the signed webhook confirms the payment, and the restaurant accepts and marks the order `READY`.
+- The order change and its event are saved together in PostgreSQL, so a Kafka outage delays work but loses nothing.
+- The worker finds the nearest free rider and makes an offer. After 30 seconds without an answer, the next rider is asked.
+- Every location ping from the rider reaches the customer live, with a new ETA, until `DELIVERED`.
 
 ## Quick start with Docker
 
@@ -18,7 +83,6 @@ cat > .env <<ENV
 NODE_ENV=production
 PORT=3000
 DATABASE_URL=postgres://tomato:tomato@postgres:5432/tomato
-DIRECT_URL=postgres://tomato:tomato@postgres:5432/tomato
 JWT_SECRET=$(openssl rand -hex 32)
 WEBHOOK_SECRET=whsec_aiopen_r2_test
 EVAL_ACTORS_ENABLED=true
@@ -34,7 +98,7 @@ docker compose up -d --wait
 curl http://127.0.0.1:3000/health
 ```
 
-With a managed database, skip `docker run` and set the two URLs to yours (`DATABASE_URL` pooled, `DIRECT_URL` direct). Apply the migrations before starting a new version.
+With a managed database, skip `docker run` and set `DATABASE_URL` to its address. Apply the migrations before starting a new version.
 
 ## Settings
 
@@ -43,7 +107,7 @@ With a managed database, skip `docker run` and set the two URLs to yours (`DATAB
 | Variable                     | Value                                                                        |
 | ---------------------------- | ---------------------------------------------------------------------------- |
 | `NODE_ENV`, `PORT`           | `production`, `3000`                                                         |
-| `DATABASE_URL`, `DIRECT_URL` | PostgreSQL addresses, see above                                              |
+| `DATABASE_URL`               | PostgreSQL address, see above                                                |
 | `REDIS_URL`, `KAFKA_BROKERS` | Compose sets both                                                            |
 | `JWT_SECRET`                 | At least 32 bytes, from `openssl rand -hex 32`                               |
 | `WEBHOOK_SECRET`             | `whsec_aiopen_r2_test` for the evaluation, so that its tests can sign events |
@@ -121,23 +185,9 @@ curl -X POST http://127.0.0.1:3000/api/payments/webhook -H 'Content-Type: applic
 
 The stream ends after `DELIVERED` or `CANCELLED`, when the token expires, and when the caller may no longer see the order. After a lost connection, connect again: the new snapshot is complete.
 
-## Feature status
+## AI support settings
 
-| Feature                                         | Status | Code in `src/`                |
-| ----------------------------------------------- | ------ | ----------------------------- |
-| M1 Roles, JWT, validation, one error format     | Done   | `modules/auth`, `shared/auth` |
-| M2 State machine, idempotent orders             | Done   | `modules/orders`              |
-| M3 Rider locations, offline after 60 s          | Done   | `modules/riders`              |
-| M4 Dispatch from a queue, 30 s offers, capacity | Done   | `modules/dispatch`, `workers` |
-| M5 Live tracking and ETA                        | Done   | `modules/tracking`            |
-| M6 Signed, idempotent payment webhook           | Done   | `modules/payments`            |
-| M7 AI support and delay reasons                 | Done\* | `modules/support`             |
-| G1 Tests for dispatch races                     | Done   | `tests/dispatch-*`            |
-| G2 Simulator                                    | Done   | `scripts/simulate-load.ts`    |
-| Bonus: batching, surge-aware assignment         | Done   | `modules/dispatch`            |
-| Bonus: rate limiting (login, webhook, support)  | Done   | `shared/http/rate-limit.ts`   |
-
-\* Answers come from real order data through the tools `get_order_snapshot`, `get_order_timeline`, `get_latest_rider_location` and `classify_order_delay`. A Gemini model is optional (`AI_ENABLED`, `AI_API_KEY`, `AI_MODEL`, and `AI_API_KEY_2` as a backup key). The server writes every fact itself, so a model cannot invent a status.
+A Gemini model is optional: set `AI_ENABLED`, `AI_API_KEY` and `AI_MODEL`, and `AI_API_KEY_2` as a backup key. Answers use four tools: `get_order_snapshot`, `get_order_timeline`, `get_latest_rider_location` and `classify_order_delay`.
 
 ## Tests
 
@@ -151,7 +201,7 @@ npm run test:infra:up            # disposable PostgreSQL, Redis and Kafka in Doc
 export TOMATO_TEST_DATABASE_URL=postgres://tomato:tomato@127.0.0.1:55432/tomato
 export TOMATO_TEST_REDIS_URL=redis://127.0.0.1:56379
 export TOMATO_TEST_KAFKA_BROKERS=127.0.0.1:59092
-DATABASE_URL=$TOMATO_TEST_DATABASE_URL DIRECT_URL=$TOMATO_TEST_DATABASE_URL npm run db:migrate
+DATABASE_URL=$TOMATO_TEST_DATABASE_URL npm run db:migrate
 npm test                         # everything
 npm run test:infra:down
 ```

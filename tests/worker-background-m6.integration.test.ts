@@ -63,7 +63,6 @@ describe('worker background loops', () => {
       'worker.js',
       isolatedProcessEnv({
         DATABASE_URL: fixture.databaseUrl,
-        DIRECT_URL: fixture.databaseUrl,
         REDIS_URL: fixture.redisUrl,
         KAFKA_BROKERS: requireTestEnv('TOMATO_TEST_KAFKA_BROKERS'),
         ...env,

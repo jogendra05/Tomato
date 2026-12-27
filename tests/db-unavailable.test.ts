@@ -19,7 +19,6 @@ describe('Postgres unavailable mapping', () => {
   const env = parseEnv({
     ...VALID_ENV,
     DATABASE_URL: unreachableDbUrl,
-    DIRECT_URL: unreachableDbUrl,
   });
   const app = createApp({ env, prisma });
 

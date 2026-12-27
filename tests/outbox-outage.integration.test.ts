@@ -333,7 +333,6 @@ describe('outbox outages and redrive', () => {
             cwd: repoRoot,
             env: isolatedProcessEnv({
               DATABASE_URL: fixture.databaseUrl,
-              DIRECT_URL: fixture.databaseUrl,
               ...env,
             }),
           },
@@ -376,7 +375,7 @@ describe('outbox outages and redrive', () => {
 
     it('fails without printing connection details when the database is unreachable', async () => {
       const url = 'postgres://user:hunter2@127.0.0.1:1/tomato';
-      const result = await cli([], { DATABASE_URL: url, DIRECT_URL: url });
+      const result = await cli([], { DATABASE_URL: url });
       expect(result.code).toBe(1);
       expect(result.stderr).toContain('Redrive failed');
       expect(result.stdout + result.stderr).not.toContain('hunter2');
@@ -404,7 +403,6 @@ describe('outbox outages and redrive', () => {
         'worker.js',
         isolatedProcessEnv({
           DATABASE_URL: databaseUrl,
-          DIRECT_URL: databaseUrl,
           REDIS_URL: redisUrl,
           KAFKA_BROKERS: `127.0.0.1:${port}`,
           OUTBOX_MAX_ATTEMPTS: '1',

@@ -64,7 +64,6 @@ describe('create-admin CLI', { timeout: 30_000 }, () => {
           cwd: repoRoot,
           env: isolatedProcessEnv({
             DATABASE_URL: database.url,
-            DIRECT_URL: database.url,
             LOG_LEVEL: 'trace',
             ...env,
           }),

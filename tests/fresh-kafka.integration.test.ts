@@ -70,7 +70,6 @@ describe('worker on a new Kafka broker', () => {
       'worker.js',
       isolatedProcessEnv({
         DATABASE_URL: database.url,
-        DIRECT_URL: database.url,
         REDIS_URL: requireTestEnv('TOMATO_TEST_REDIS_URL'),
         KAFKA_BROKERS: `127.0.0.1:${port}`,
         KAFKA_NUM_PARTITIONS: String(PARTITIONS),

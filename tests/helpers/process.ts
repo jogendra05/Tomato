@@ -11,11 +11,14 @@ export const DUMMY_PROCESS_ENV: NodeJS.ProcessEnv = {
   PORT: '3999',
   LOG_LEVEL: 'info',
   DATABASE_URL: 'postgres://user:pass@127.0.0.1:1/tomato',
-  DIRECT_URL: 'postgres://user:pass@127.0.0.1:1/tomato',
   REDIS_URL: 'redis://127.0.0.1:1',
   KAFKA_BROKERS: '127.0.0.1:1',
   JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
   WEBHOOK_SECRET: 'test-webhook-secret',
+  // Set here, so that a real key in a local .env is never used by a test.
+  AI_ENABLED: 'false',
+  AI_API_KEY: '',
+  AI_API_KEY_2: '',
 };
 
 export type ProcessHandle = {

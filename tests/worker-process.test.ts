@@ -12,7 +12,6 @@ const DUMMY_WORKER_ENV: NodeJS.ProcessEnv = {
   PORT: '3999',
   LOG_LEVEL: 'info',
   DATABASE_URL: 'postgres://user:pass@127.0.0.1:1/tomato',
-  DIRECT_URL: 'postgres://user:pass@127.0.0.1:1/tomato',
   REDIS_URL: 'redis://127.0.0.1:1',
   KAFKA_BROKERS: '127.0.0.1:1',
   JWT_SECRET: 'test-jwt-secret-that-is-at-least-32-bytes',
