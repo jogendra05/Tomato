@@ -11,10 +11,6 @@ const refuseBlank = (value: unknown): unknown =>
   typeof value === 'string' && value.trim() === '' ? Number.NaN : value;
 const nonNegativeInt = z.preprocess(refuseBlank, z.coerce.number().int().nonnegative());
 const nonNegativeNumber = z.preprocess(refuseBlank, z.coerce.number().nonnegative());
-const positiveIntList = z
-  .string()
-  .regex(/^\s*[1-9]\d*\s*(,\s*[1-9]\d*\s*)*$/, 'must be whole numbers separated by commas')
-  .transform((value) => value.split(',').map(Number));
 const positiveNumber = z.coerce.number().positive();
 
 // The messages are fixed, because the value can contain a password.
@@ -87,10 +83,12 @@ export const envSchema = z
     DISPATCH_RADIUS_KM: positiveNumber.default(5),
     OFFER_TTL_SECONDS: positiveInt.default(30),
     RIDER_OFFLINE_SECONDS: positiveInt.default(60),
-    // Waits before the automatic retries after a search that found no rider. After the last one the
-    // order goes to operations.
-    DISPATCH_RETRY_DELAYS_SECONDS: positiveIntList.default([5, 15, 30, 60, 120]),
-    DISPATCH_RIDER_COOLDOWN_SECONDS: positiveInt.default(180),
+    // A search that found no rider is repeated after this wait, at most this many times. After the
+    // last one the order goes to operations.
+    DISPATCH_RETRY_SECONDS: positiveInt.default(5),
+    DISPATCH_MAX_RETRIES: positiveInt.default(180),
+    // Counted from the offer. An ignored offer takes OFFER_TTL_SECONDS of it.
+    DISPATCH_RIDER_COOLDOWN_SECONDS: positiveInt.default(60),
     // Orders dispatched at once. Each holds one worker database connection while it reserves.
     DISPATCH_CONCURRENCY: positiveInt.default(2),
     // Two waiting orders whose routes fit may go to one rider as a batch. A meal may travel at most

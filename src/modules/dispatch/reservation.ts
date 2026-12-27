@@ -9,7 +9,7 @@ import type { ScoredRider } from './surge.js';
  * Offers one rider can get for an order before an operator queues it again. Without a limit, a few
  * riders who ignore offers would keep an order circling for ever once their cooldown ends.
  */
-export const MAX_OFFERS_PER_RIDER = 3;
+export const MAX_OFFERS_PER_RIDER = 10;
 
 /** An order whose row lock the caller holds, in the order of pickup. */
 export type OrderToOffer = {
@@ -51,7 +51,9 @@ function mayReceiveOffers(
 /**
  * Reserves one place per order on the first free rider of the list and creates the offers, in one
  * statement. So there are offers for all the orders or for none, the number of full riders nearby
- * does not matter, and at most one rider row is locked. Returns the rider, or null.
+ * does not matter, and at most one rider row is locked. Riders with the fewest earlier offers for
+ * these orders come first, so nobody is asked again while another free rider was not asked yet.
+ * Returns the rider, or null.
  */
 export async function reserveFirstRider(
   tx: Prisma.TransactionClient,
@@ -88,7 +90,15 @@ export async function reserveFirstRider(
           WHERE active.order_id = ANY(${orderIds}::uuid[])
             AND active.status IN ('PENDING', 'ACCEPTED')
         )
-      ORDER BY candidate.position
+      ORDER BY (
+        SELECT COUNT(*) FROM offers earlier
+        INNER JOIN unnest(
+          ${orderIds}::uuid[],
+          ${orders.map((order) => order.round)}::int[]
+        ) AS wanted(order_id, round)
+          ON earlier.order_id = wanted.order_id AND earlier.dispatch_round = wanted.round
+        WHERE earlier.rider_id = r.user_id
+      ), candidate.position
       LIMIT 1
       ${lock}
     ), reserved AS (

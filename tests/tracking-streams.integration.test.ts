@@ -505,7 +505,10 @@ describe('tracking streams', () => {
       (event) => event.data.dispatch_status === 'WAITING_FOR_RIDER',
       2000,
     );
-    await prisma.order.update({ where: { id: orderId! }, data: { dispatchAttemptCount: 5 } });
+    await prisma.order.update({
+      where: { id: orderId! },
+      data: { dispatchAttemptCount: env.DISPATCH_MAX_RETRIES },
+    });
     await handleDispatchRequested({ prisma, redis, env, orderId: orderId! });
     const gaveUp = await client.waitForEvent(
       'EXHAUSTED',

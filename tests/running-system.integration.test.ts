@@ -253,7 +253,7 @@ describe('running system', () => {
     const env = { ...fixture.env, RESTAURANT_ACCEPT_TIMEOUT_SECONDS: 2 };
     const app = createApp({ ...fixture, env });
     const actors = await seedActors(app);
-    const overrides = { DISPATCH_RETRY_DELAYS_SECONDS: '1,2,1' };
+    const overrides = { DISPATCH_RETRY_SECONDS: '2', DISPATCH_MAX_RETRIES: '3' };
     const [lonely] = (await insertReadyOrders(prisma, actors, 1)) as [string];
     await prisma.$transaction((tx) =>
       insertOutboxEvent(tx, {

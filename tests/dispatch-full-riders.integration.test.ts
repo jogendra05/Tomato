@@ -43,7 +43,7 @@ describe('dispatch among full riders', () => {
   let kafka: Kafka;
 
   beforeAll(async () => {
-    fixture = await openDispatchFixture(3);
+    fixture = await openDispatchFixture(3, { DISPATCH_MAX_RETRIES: '5' });
     proxy = await startLatencyProxy(fixture.databaseUrl, ROUND_TRIP_MS);
     slow = createCountingPrisma(proxy.url);
     actors = await seedActors(createApp({ env: fixture.env, prisma: fixture.prisma }), {
@@ -199,11 +199,7 @@ describe('dispatch among full riders', () => {
     const [orderId] = await insertReadyOrders(fixture.prisma, actors, 1);
     const down = new Redis('redis://127.0.0.1:1', { lazyConnect: true, retryStrategy: () => null });
     down.on('error', () => undefined);
-    for (
-      let failure = 0;
-      failure < fixture.env.DISPATCH_RETRY_DELAYS_SECONDS.length + 1;
-      failure += 1
-    ) {
+    for (let failure = 0; failure < fixture.env.DISPATCH_MAX_RETRIES + 1; failure += 1) {
       await dispatch(orderId!, fixture.prisma, down);
     }
     const read = () => fixture.prisma.order.findUniqueOrThrow({ where: { id: orderId } });

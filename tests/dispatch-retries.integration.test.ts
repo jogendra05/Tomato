@@ -25,7 +25,9 @@ import {
 } from './helpers/dispatch.js';
 import { postOffer, postStatus, seedActors, type SeededActors } from './helpers/integration.js';
 
-const DELAYS = [5, 15, 30, 60, 120];
+const RETRY_SECONDS = 5;
+/** Fewer than the default, so that the tests reach the end. */
+const MAX_RETRIES = 5;
 const STRANDED_AFTER_SECONDS = 240;
 
 /** How long dispatch tries by itself, and how operators take over. */
@@ -39,7 +41,7 @@ describe('dispatch retries', () => {
   let orderId: string;
 
   beforeAll(async () => {
-    fixture = await openDispatchFixture(9);
+    fixture = await openDispatchFixture(9, { DISPATCH_MAX_RETRIES: String(MAX_RETRIES) });
     ({ prisma, redis, env } = fixture);
     app = createApp({ env, prisma, redis });
   }, 60_000);
@@ -93,7 +95,7 @@ describe('dispatch retries', () => {
   async function exhaust(): Promise<number[]> {
     const delays: number[] = [];
     let eventId: string = randomUUID();
-    for (let retry = 0; retry < DELAYS.length; retry += 1) {
+    for (let retry = 0; retry < MAX_RETRIES; retry += 1) {
       await dispatch(eventId);
       const next = await takeRetry();
       eventId = next.eventId;
@@ -103,8 +105,8 @@ describe('dispatch retries', () => {
     return delays;
   }
 
-  it('makes one search and five retries, then hands the order to operations', async () => {
-    expect(env.DISPATCH_RETRY_DELAYS_SECONDS).toEqual(DELAYS);
+  it('searches again every five seconds up to the limit, then hands the order to operations', async () => {
+    expect(env.DISPATCH_RETRY_SECONDS).toBe(RETRY_SECONDS);
     const logs = captureLogs();
     let delays: number[];
     try {
@@ -112,15 +114,16 @@ describe('dispatch retries', () => {
     } finally {
       logs.restore();
     }
-    for (const [index, delay] of delays.entries()) {
-      expect(delay).toBeGreaterThan(DELAYS[index]! - 0.5);
-      expect(delay).toBeLessThan(DELAYS[index]! * 1.2 + 0.5);
+    expect(delays).toHaveLength(MAX_RETRIES);
+    for (const delay of delays) {
+      expect(delay).toBeGreaterThan(RETRY_SECONDS - 0.5);
+      expect(delay).toBeLessThan(RETRY_SECONDS * 1.2 + 0.5);
     }
     expect(await readOrder()).toMatchObject({
       status: 'READY',
       paymentStatus: 'SUCCEEDED',
       dispatchStatus: 'EXHAUSTED',
-      dispatchAttemptCount: 5,
+      dispatchAttemptCount: MAX_RETRIES,
       nextDispatchAt: null,
       opsAttentionReason: 'DISPATCH_EXHAUSTED',
       refundRequired: false,
@@ -153,7 +156,7 @@ describe('dispatch retries', () => {
       await restarted.$disconnect();
     }
     expect((await readOrder()).dispatchAttemptCount).toBe(2);
-    expect((await takeRetry()).delaySeconds).toBeGreaterThan(14.5);
+    expect((await takeRetry()).delaySeconds).toBeGreaterThan(RETRY_SECONDS - 0.5);
   });
 
   it('schedules one retry when the same event arrives many times', async () => {
@@ -281,7 +284,7 @@ describe('dispatch retries', () => {
     expect(await redrive()).toBe('NOTHING_TO_DO');
   });
 
-  it('ends an order that every rider ignores, after three offers to each', async () => {
+  it('ends an order that every rider ignores, after ten offers to each', async () => {
     await pingRiders(
       redis,
       actors.riders.map((rider) => rider.id),
@@ -290,7 +293,7 @@ describe('dispatch retries', () => {
     let steps = 0;
     while ((await readOrder()).dispatchStatus !== 'EXHAUSTED') {
       steps += 1;
-      expect(steps).toBeLessThan(30);
+      expect(steps).toBeLessThan(40);
       await dispatch();
       // The offer runs out, and so does the rider's cooldown.
       await prisma.$executeRaw`
@@ -309,13 +312,64 @@ describe('dispatch retries', () => {
       where: { orderId },
       _count: true,
     });
-    expect(offers.map((entry) => entry._count)).toEqual([3, 3]);
+    expect(offers.map((entry) => entry._count)).toEqual([10, 10]);
     await expectLoadsIntact(prisma);
 
     // A new round allows new offers.
     expect(await redrive()).toBe('DISPATCH_QUEUED');
     await dispatch();
     expect(await prisma.offer.count({ where: { orderId, status: 'PENDING' } })).toBe(1);
+  });
+
+  /** Ends the pending offer as expired and moves all offers back in time. */
+  async function ignoreOffer(secondsLater: number): Promise<string> {
+    const { id, riderId } = await prisma.offer.findFirstOrThrow({
+      where: { orderId, status: 'PENDING' },
+    });
+    await prisma.$executeRaw`
+      UPDATE offers SET created_at = created_at - ${secondsLater} * INTERVAL '1 second',
+        expires_at = CASE WHEN id = ${id}::uuid THEN NOW() - INTERVAL '1 second' ELSE expires_at END
+      WHERE order_id = ${orderId}::uuid
+    `;
+    await expireDueOffers({ prisma, redis, env });
+    await prisma.outboxEvent.updateMany({
+      where: { aggregateId: orderId, publishedAt: null },
+      data: { publishedAt: new Date() },
+    });
+    return riderId;
+  }
+
+  it('offers the order to the only rider again a minute after an ignored offer', async () => {
+    expect(env.DISPATCH_RIDER_COOLDOWN_SECONDS).toBe(60);
+    const rider = actors.riders[0]!;
+    await pingRiders(redis, [rider.id], actors.near);
+    await dispatch();
+    expect(await ignoreOffer(50)).toBe(rider.id);
+    await dispatch();
+    expect(await prisma.offer.count({ where: { orderId } })).toBe(1);
+    expect((await takeRetry()).delaySeconds).toBeLessThan(RETRY_SECONDS * 1.2 + 0.5);
+
+    await prisma.$executeRaw`
+      UPDATE offers SET created_at = created_at - INTERVAL '11 seconds'
+      WHERE order_id = ${orderId}::uuid
+    `;
+    await dispatch();
+    expect(await prisma.offer.count({ where: { orderId, riderId: rider.id } })).toBe(2);
+    await expectLoadsIntact(prisma);
+  });
+
+  it('asks a rider who was not asked yet before a nearer one who ignored the order', async () => {
+    const near = actors.riders[0]!;
+    const far = actors.riders[1]!;
+    await pingRiders(redis, [near.id], actors.near);
+    await pingRiders(redis, [far.id], { ...actors.near, lat: actors.near.lat + 0.02 });
+    const asked: string[] = [];
+    for (let offer = 0; offer < 4; offer += 1) {
+      await dispatch();
+      // Longer than the cooldown, so only the number of earlier offers decides.
+      asked.push(await ignoreOffer(61));
+    }
+    expect(asked).toEqual([near.id, far.id, near.id, far.id]);
   });
 
   it('starts the count again after a rider accepted and then dropped out', async () => {

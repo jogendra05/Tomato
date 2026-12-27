@@ -19,7 +19,8 @@ describe('event trace through the worker', () => {
 
   beforeAll(async () => {
     fixture = await openDispatchFixture(14, {
-      DISPATCH_RETRY_DELAYS_SECONDS: '1,1,1,1,1',
+      DISPATCH_RETRY_SECONDS: '1',
+      DISPATCH_MAX_RETRIES: '5',
       WORKER_IDLE_POLL_SECONDS: '1',
     });
     kafka = new Kafka({ brokers: fixture.env.KAFKA_BROKERS, logLevel: logLevel.NOTHING });

@@ -68,7 +68,7 @@ flowchart TB
 
 - The customer orders, the signed webhook confirms the payment, and the restaurant accepts and marks the order `READY`.
 - The order change and its event are saved together in PostgreSQL, so a Kafka outage delays work but loses nothing.
-- The worker finds the nearest free rider and makes an offer. After 30 seconds without an answer, the next rider is asked.
+- The worker finds the nearest free rider and makes an offer. After 30 seconds without an answer, the next rider is asked. If no rider is free, it searches again every 5 seconds, and riders who missed or rejected the order can be asked again after a minute.
 - Every location ping from the rider reaches the customer live, with a new ETA, until `DELIVERED`.
 
 ## Quick start with Docker

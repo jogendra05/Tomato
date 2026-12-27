@@ -115,7 +115,7 @@ async function lockOrderForDispatch(
 
 /**
  * Stores the next attempt as a delayed outbox event, so it survives any crash. A counted attempt
- * uses up one of DISPATCH_RETRY_DELAYS_SECONDS; when none is left, the order goes to operations
+ * uses up one of DISPATCH_MAX_RETRIES; when none is left, the order goes to operations
  * instead. The count is stored on the order and starts again only when a rider accepts or an
  * operator queues the order. Returns true when dispatch gave up.
  */
@@ -146,7 +146,11 @@ async function scheduleRetry(
 
   const retry = order.dispatch_attempt_count + 1;
   const delayMs =
-    options.uncountedDelayMs ?? dispatchRetryDelayMs(retry, env.DISPATCH_RETRY_DELAYS_SECONDS);
+    options.uncountedDelayMs ??
+    dispatchRetryDelayMs(retry, {
+      seconds: env.DISPATCH_RETRY_SECONDS,
+      maxRetries: env.DISPATCH_MAX_RETRIES,
+    });
   if (delayMs === null) {
     await markForAttention(tx, orderId, 'DISPATCH_EXHAUSTED', {
       data: { dispatchStatus: 'EXHAUSTED', nextDispatchAt: null },
