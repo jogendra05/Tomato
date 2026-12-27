@@ -10,19 +10,19 @@ It is one TypeScript codebase and one Docker image that runs as two processes: a
 
 ## Features
 
-All seven required modules (M1–M7), both good-to-have items (G1, G2) and the bonus features are complete.
+All seven required modules, both good-to-have items and the bonus features are complete.
 
 **For customers, restaurants and riders**
 
-| Feature                     | What it does                                                                                                                                                                                           | Code                               |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------- |
-| **Accounts and roles** (M1) | Sign-up and login with JWT for customers, restaurants, riders and admins. Only an admin can see other people's orders.                                                                                 | [`auth`](src/modules/auth)         |
-| **Orders** (M2)             | `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, or `CANCELLED`. Wrong steps are refused, and a repeated request never creates a second order.                                                     | [`orders`](src/modules/orders)     |
-| **Rider locations** (M3)    | Late or repeated pings never replace a newer position. A rider silent for 60 seconds gets no new offers.                                                                                               | [`riders`](src/modules/riders)     |
-| **Automatic dispatch** (M4) | Offers a ready order to a nearby free rider, who has 30 seconds to accept before the next one is asked. An order never gets two riders, and a rider never gets too many orders.                        | [`dispatch`](src/modules/dispatch) |
-| **Live tracking** (M5)      | The customer sees the rider move, with an ETA, through one open connection (SSE) instead of asking again and again.                                                                                    | [`tracking`](src/modules/tracking) |
-| **Payments** (M6)           | Signed webhook. Forged, old and repeated messages are refused, and a restaurant can accept only a paid order.                                                                                          | [`payments`](src/modules/payments) |
-| **AI support** (M7)         | Answers "Where is my order?" and "Why is it late?" from real order data. Gemini picks which facts answer the question, but the server writes them, so it cannot invent a status. Works without AI too. | [`support`](src/modules/support)   |
+| Feature                | What it does                                                                                                                                                                                           | Code                               |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------- |
+| **Accounts and roles** | Sign-up and login with JWT for customers, restaurants, riders and admins. Only an admin can see other people's orders.                                                                                 | [`auth`](src/modules/auth)         |
+| **Orders**             | `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, or `CANCELLED`. Wrong steps are refused, and a repeated request never creates a second order.                                                     | [`orders`](src/modules/orders)     |
+| **Rider locations**    | Late or repeated pings never replace a newer position. A rider silent for 60 seconds gets no new offers.                                                                                               | [`riders`](src/modules/riders)     |
+| **Automatic dispatch** | Offers a ready order to a nearby free rider, who has 30 seconds to accept before the next one is asked. An order never gets two riders, and a rider never gets too many orders.                        | [`dispatch`](src/modules/dispatch) |
+| **Live tracking**      | The customer sees the rider move, with an ETA, through one open connection (SSE) instead of asking again and again.                                                                                    | [`tracking`](src/modules/tracking) |
+| **Payments**           | Signed webhook. Forged, old and repeated messages are refused, and a restaurant can accept only a paid order.                                                                                          | [`payments`](src/modules/payments) |
+| **AI support**         | Answers "Where is my order?" and "Why is it late?" from real order data. Gemini picks which facts answer the question, but the server writes them, so it cannot invent a status. Works without AI too. | [`support`](src/modules/support)   |
 
 **Beyond the basics**
 
@@ -31,8 +31,8 @@ All seven required modules (M1–M7), both good-to-have items (G1, G2) and the b
 | **Order batching** (bonus)       | One rider gets two orders when one route fits both and no meal travels more than 2 km extra.        | [`dispatch`](src/modules/dispatch)                  |
 | **Surge-aware dispatch** (bonus) | Keeps riders in busy zones instead of always taking the nearest one.                                | [`selection.ts`](src/modules/dispatch/selection.ts) |
 | **Rate limiting** (bonus)        | Protects login, the webhook and AI support from floods.                                             | [`rate-limit.ts`](src/shared/http/rate-limit.ts)    |
-| **Race tests** (G1)              | Many riders and orders compete at the same moment, on real PostgreSQL, Redis and Kafka.             | [`tests`](tests)                                    |
-| **Load simulator** (G2)          | Plays hundreds of orders from payment to delivery and checks every rule.                            | [`simulate-load.ts`](scripts/simulate-load.ts)      |
+| **Race tests**                   | Many riders and orders compete at the same moment, on real PostgreSQL, Redis and Kafka.             | [`tests`](tests)                                    |
+| **Load simulator**               | Plays hundreds of orders from payment to delivery and checks every rule.                            | [`simulate-load.ts`](scripts/simulate-load.ts)      |
 | **Built for failures**           | Events are saved with the order, so a Kafka outage or a worker crash delays work but loses nothing. | [`workers`](src/workers)                            |
 
 **Load test:** 300 orders in 2 minutes with 100 simulated riders, on one laptop.
@@ -116,7 +116,7 @@ For the evaluation also set `EVAL_ACTORS_ENABLED=true`; it is `false` by default
 
 ## Test logins
 
-**Demo accounts**, password `tomato123`. This command creates them, or resets them if they exist:
+**Demo accounts**, password `tomato123`. They are ready to use on the live deployment. On your own deployment, this command creates them, or resets them if they exist:
 
 ```bash
 docker compose exec api node dist/cli/seed-demo.js
@@ -220,11 +220,11 @@ It exits with `1` if an order had two riders, a rider had too many orders, or an
 
 ## AI usage log
 
-| Phase                      | Tool                      | Used for                                                                          |
-| -------------------------- | ------------------------- | --------------------------------------------------------------------------------- |
-| **Planning and design**    | **ChatGPT**               | Analysing requirements, splitting the system into modules, comparing technologies |
-| **Implementation (M1–M9)** | **Claude**                | Primary coding assistant, module by module                                        |
-| **Quality checks**         | **Independent AI agents** | Code reviews, testing, security checks, load testing, finding edge cases          |
+| Phase                   | Tool                      | Used for                                                                          |
+| ----------------------- | ------------------------- | --------------------------------------------------------------------------------- |
+| **Planning and design** | **ChatGPT**               | Analysing requirements, splitting the system into modules, comparing technologies |
+| **Implementation**      | **Claude**                | Primary coding assistant, module by module                                        |
+| **Quality checks**      | **Independent AI agents** | Code reviews, testing, security checks, load testing, finding edge cases          |
 
 **Planning and design.** With ChatGPT I discussed the architecture and the trade-offs of **Kafka, Redis, PostgreSQL, event-driven architecture, concurrency and failure handling**. Before development began, I:
 
